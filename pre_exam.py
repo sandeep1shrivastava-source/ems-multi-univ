@@ -1,8 +1,10 @@
 import io
+import re
 import uuid
 import sqlite3
 import pandas as pd
 import streamlit as st
+from docx import Document
 
 
 def init_student_tables(conn: sqlite3.Connection):
@@ -74,6 +76,38 @@ def generate_sample_student_excel(univ: str, prog: str, batch: str, spec: str, s
     return buffer.getvalue()
 
 
+def _read_any_student_file(uploaded_file) -> pd.DataFrame:
+    """Reads student roster from XLSX, CSV, TXT, DOCX, or DOC."""
+    fname_low = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.read()
+
+    if fname_low.endswith(".csv"):
+        text_data = raw_bytes.decode("utf-8", errors="ignore")
+        return pd.read_csv(io.StringIO(text_data))
+
+    elif fname_low.endswith(".txt"):
+        text_data = raw_bytes.decode("utf-8", errors="ignore")
+        return pd.read_csv(io.StringIO(text_data), sep=None, engine="python")
+
+    elif fname_low.endswith((".docx", ".doc")):
+        try:
+            doc = Document(io.BytesIO(raw_bytes))
+            if doc.tables:
+                rows = [[c.text.strip() for c in r.cells] for r in doc.tables[0].rows]
+                if len(rows) > 1:
+                    return pd.DataFrame(rows[1:], columns=rows[0])
+        except Exception:
+            pass
+        text_fallback = re.sub(r"[^\x20-\x7E\r\n\t]", " ", raw_bytes.decode("latin-1", errors="ignore"))
+        lines = [ln for ln in text_fallback.splitlines() if any(sep in ln for sep in ["\t", "|", ","])]
+        if len(lines) > 1:
+            return pd.read_csv(io.StringIO("\n".join(lines)), sep=None, engine="python")
+        return pd.DataFrame()
+
+    else:
+        return pd.read_excel(io.BytesIO(raw_bytes))
+
+
 def render_pre_exam_tab(conn: sqlite3.Connection):
     init_student_tables(conn)
     st.subheader("Step A: Select Target University & Locked Batch Scheme")
@@ -100,7 +134,7 @@ def render_pre_exam_tab(conn: sqlite3.Connection):
         min_att = st.number_input("Min Attendance Required (%)", min_value=0, max_value=100, value=75)
 
     st.divider()
-    st.subheader("Step B: Download Template & Upload Student Roster (Excel / CSV)")
+    st.subheader("Step B: Download Template & Upload Student Roster (Excel, CSV, TXT, DOC, DOCX)")
 
     template_bytes = generate_sample_student_excel(sel_univ, sel_prog, sel_batch, sel_spec, sel_sem)
     st.download_button(
@@ -111,24 +145,17 @@ def render_pre_exam_tab(conn: sqlite3.Connection):
     )
 
     uploaded_students = st.file_uploader(
-    "Upload Filled Student Roster (.xlsx, .csv, .txt, .docx, .doc)",
-    type=["xlsx", "csv", "txt", "docx", "doc"],
-    key="student_uploader",
+        "Upload Filled Student Roster (XLSX, CSV, TXT, DOC, DOCX)",
+        type=None,
+        key="student_uploader",
     )
 
-   fname_low = uploaded_students.name.lower()
-if fname_low.endswith(".csv"):
-    df_students = pd.read_csv(uploaded_students)
-elif fname_low.endswith(".txt"):
-    df_students = pd.read_csv(uploaded_students, sep=None, engine="python")
-elif fname_low.endswith((".docx", ".doc")):
-    from docx import Document
-    import io
-    doc = Document(io.BytesIO(uploaded_students.read()))
-    rows = [[c.text.strip() for c in r.cells] for r in doc.tables[0].rows]
-    df_students = pd.DataFrame(rows[1:], columns=rows[0])
-else:
-    df_students = pd.read_excel(uploaded_students)
+    if uploaded_students is not None:
+        df_students = _read_any_student_file(uploaded_students)
+
+        if df_students.empty:
+            st.error("Could not extract a student table from the uploaded file.")
+            return
 
         st.write("### Preview Uploaded Student Data")
         edited_students = st.data_editor(df_students, num_rows="dynamic", use_container_width=True)
@@ -136,8 +163,8 @@ else:
         if st.button("Register Students & Generate Seat / Dummy Barcodes", type="primary"):
             saved_count = 0
             for idx, row in edited_students.iterrows():
-                enroll_no = str(row.get("Enrollment_No", "")).strip()
-                s_name = str(row.get("Student_Name", "")).strip()
+                enroll_no = str(row.get("Enrollment_No", row.get("REGNO", ""))).strip()
+                s_name = str(row.get("Student_Name", row.get("SNAME", ""))).strip()
                 if not enroll_no or not s_name:
                     continue
 
