@@ -4,6 +4,7 @@ import re
 import sqlite3
 import pandas as pd
 import streamlit as st
+from docx import Document
 
 
 GRADE_TO_POINT = {
@@ -44,7 +45,6 @@ def init_result_tables(conn: sqlite3.Connection):
         )
     """)
 
-    # Auto-repair if an older compiled_results table exists without new columns
     existing_cols = [row[1] for row in conn.execute("PRAGMA table_info(compiled_results)").fetchall()]
     required_cols = {
         "father_name": "TEXT DEFAULT ''",
@@ -95,7 +95,6 @@ def _unpivot_mm_sheet(df: pd.DataFrame, attempt_source: str) -> pd.DataFrame:
             raw_gr = row.get(f"PAP{i}GR")
             p_gr = str(raw_gr).strip().upper() if pd.notna(raw_gr) else ""
 
-            # In Supply sheets, blank grade means the student did not re-attempt this paper
             if attempt_source == "SUPPLEMENTARY" and p_gr == "":
                 continue
 
@@ -124,37 +123,204 @@ def _unpivot_mm_sheet(df: pd.DataFrame, attempt_source: str) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def parse_multi_sheet_workbook(uploaded_file) -> dict:
+def _normalize_flat_marks_df(df: pd.DataFrame, default_prog: str, default_batch: str, default_sem: str) -> pd.DataFrame:
     """
-    Reads an Excel workbook containing multiple sheets:
-    - 'Student Data'
-    - 'Regular_MM_*'
-    - 'Supply_MM_*'
-    Merges Supplementary attempts over Regular attempts and computes Semester SGPA & Cumulative CGPA.
+    Normalizes flat tabular marks files (from CSV, TXT, or DOCX tables) where each row is
+    either a wide PAP1C row OR a standard subject-wise marks row:
+    (REGNO/Enrollment_No, SNAME/Student_Name, Subject_Code, Subject_Name, Credits, Grade or Marks)
     """
-    xls = pd.ExcelFile(uploaded_file)
-    sheet_names = xls.sheet_names
+    df = df.dropna(how="all").copy()
+    df.columns = [str(c).strip() for c in df.columns]
 
-    student_meta_df = pd.DataFrame()
-    regular_long_df = pd.DataFrame()
-    supply_long_df = pd.DataFrame()
+    # If it is already in wide PAP1C format (exported as CSV/TXT/DOCX)
+    if "PAP1C" in df.columns:
+        return _unpivot_mm_sheet(df, "REGULAR")
 
-    for s_name in sheet_names:
-        lower_s = s_name.lower()
-        df_sheet = pd.read_excel(xls, sheet_name=s_name)
+    col_lookup = {c.lower(): c for c in df.columns}
+    reg_col = col_lookup.get("regno") or col_lookup.get("enrollment_no") or col_lookup.get("roll_no")
+    name_col = col_lookup.get("sname") or col_lookup.get("student_name") or col_lookup.get("name")
+    code_col = col_lookup.get("subject_code") or col_lookup.get("paper_code") or col_lookup.get("code")
+    title_col = col_lookup.get("subject_name") or col_lookup.get("paper_name") or col_lookup.get("subject")
+    cr_col = col_lookup.get("credits") or col_lookup.get("credit")
+    gr_col = col_lookup.get("grade")
+    marks_col = col_lookup.get("total_marks") or col_lookup.get("marks")
+    course_col = col_lookup.get("course") or col_lookup.get("program")
+    batch_col = col_lookup.get("batch") or col_lookup.get("regu")
+    sem_col = col_lookup.get("sem") or col_lookup.get("semester")
 
-        if "student" in lower_s:
-            student_meta_df = df_sheet
-        elif "regular" in lower_s and "PAP1C" in df_sheet.columns:
-            regular_long_df = pd.concat(
-                [regular_long_df, _unpivot_mm_sheet(df_sheet, "REGULAR")], ignore_index=True
-            )
-        elif "supply" in lower_s and "PAP1C" in df_sheet.columns:
-            supply_long_df = pd.concat(
-                [supply_long_df, _unpivot_mm_sheet(df_sheet, "SUPPLEMENTARY")], ignore_index=True
-            )
+    if not reg_col or not code_col:
+        return pd.DataFrame()
 
-    # Merge Supplementary grades over Regular grades per (REGNO, SEM, Subject_Code)
+    records = []
+    for _, row in df.iterrows():
+        regno = str(row.get(reg_col, "")).strip()
+        if not regno or regno.lower() == "nan":
+            continue
+
+        sname = str(row.get(name_col, "Student")).strip() if name_col else "Student"
+        p_code = str(row.get(code_col, "")).strip()
+        p_name = str(row.get(title_col, p_code)).strip() if title_col else p_code
+        p_cr = float(row.get(cr_col, 4.0) or 4.0) if cr_col else 4.0
+        course = str(row.get(course_col, default_prog)).strip() if course_col else default_prog
+        batch = str(row.get(batch_col, default_batch)).strip() if batch_col else default_batch
+        raw_sem = str(row.get(sem_col, default_sem)).strip() if sem_col else default_sem
+        sem_lbl = f"Semester {raw_sem}" if raw_sem.isdigit() else raw_sem
+
+        # Determine grade from Grade column or numeric Marks column
+        if gr_col and pd.notna(row.get(gr_col)):
+            p_gr = str(row.get(gr_col)).strip().upper()
+        elif marks_col and pd.notna(row.get(marks_col)):
+            m_val = float(row.get(marks_col))
+            if m_val >= 80:
+                p_gr = "O"
+            elif m_val >= 70:
+                p_gr = "A+"
+            elif m_val >= 60:
+                p_gr = "A"
+            elif m_val >= 55:
+                p_gr = "B+"
+            elif m_val >= 50:
+                p_gr = "B"
+            elif m_val >= 45:
+                p_gr = "C"
+            elif m_val >= 40:
+                p_gr = "P"
+            else:
+                p_gr = "F"
+        else:
+            p_gr = "AB"
+
+        p_grp = GRADE_TO_POINT.get(p_gr, 0.0)
+        p_tgrp = p_cr * p_grp if p_gr not in ("", "F", "AB") else 0.0
+
+        records.append({
+            "COURSE": course,
+            "SEM": sem_lbl,
+            "BATCH": batch,
+            "REGNO": regno,
+            "SNAME": sname,
+            "Subject_Code": p_code,
+            "Subject_Name": p_name,
+            "Paper_Type": "TI",
+            "Credits": p_cr,
+            "Grade": p_gr,
+            "Grade_Point": p_grp,
+            "Credit_Points": p_tgrp,
+            "Attempt_Type": "REGULAR",
+            "Paper_Session": batch,
+        })
+
+    return pd.DataFrame(records)
+
+
+def _extract_df_from_any_marks_file(uploaded_file, default_prog="PROG", default_batch="2025-26", default_sem="Semester 1") -> dict:
+    """
+    Reads marks from XLSX (multi-sheet or single-sheet), CSV, TXT, or DOCX/DOC.
+    """
+    file_name = uploaded_file.name
+    lower_name = file_name.lower()
+
+    # 1. EXCEL (.xlsx)
+    if lower_name.endswith(".xlsx"):
+        xls = pd.ExcelFile(uploaded_file)
+        sheet_names = xls.sheet_names
+        student_meta_df = pd.DataFrame()
+        regular_long_df = pd.DataFrame()
+        supply_long_df = pd.DataFrame()
+
+        for s_name in sheet_names:
+            lower_s = s_name.lower()
+            df_sheet = pd.read_excel(xls, sheet_name=s_name)
+
+            if "student" in lower_s:
+                student_meta_df = df_sheet
+            elif "supply" in lower_s and "PAP1C" in df_sheet.columns:
+                supply_long_df = pd.concat(
+                    [supply_long_df, _unpivot_mm_sheet(df_sheet, "SUPPLEMENTARY")], ignore_index=True
+                )
+            elif "PAP1C" in df_sheet.columns:
+                regular_long_df = pd.concat(
+                    [regular_long_df, _unpivot_mm_sheet(df_sheet, "REGULAR")], ignore_index=True
+                )
+            else:
+                flat = _normalize_flat_marks_df(df_sheet, default_prog, default_batch, default_sem)
+                if not flat.empty:
+                    regular_long_df = pd.concat([regular_long_df, flat], ignore_index=True)
+
+        return {
+            "sources": sheet_names,
+            "student_meta_df": student_meta_df,
+            "regular_long_df": regular_long_df,
+            "supply_long_df": supply_long_df,
+        }
+
+    # 2. CSV (.csv)
+    elif lower_name.endswith(".csv"):
+        df_csv = pd.read_csv(uploaded_file)
+        regular_long_df = _normalize_flat_marks_df(df_csv, default_prog, default_batch, default_sem)
+        return {
+            "sources": [file_name],
+            "student_meta_df": pd.DataFrame(),
+            "regular_long_df": regular_long_df,
+            "supply_long_df": pd.DataFrame(),
+        }
+
+    # 3. TEXT (.txt)
+    elif lower_name.endswith(".txt"):
+        text_data = uploaded_file.read().decode("utf-8", errors="ignore")
+        df_txt = pd.read_csv(io.StringIO(text_data), sep=None, engine="python")
+        regular_long_df = _normalize_flat_marks_df(df_txt, default_prog, default_batch, default_sem)
+        return {
+            "sources": [file_name],
+            "student_meta_df": pd.DataFrame(),
+            "regular_long_df": regular_long_df,
+            "supply_long_df": pd.DataFrame(),
+        }
+
+    # 4. WORD (.docx / .doc)
+    elif lower_name.endswith((".docx", ".doc")):
+        raw_bytes = uploaded_file.read()
+        regular_long_df = pd.DataFrame()
+        try:
+            doc = Document(io.BytesIO(raw_bytes))
+            for tbl in doc.tables:
+                rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+                if len(rows) > 1 and len(rows[0]) >= 3:
+                    t_df = pd.DataFrame(rows[1:], columns=rows[0])
+                    flat = _normalize_flat_marks_df(t_df, default_prog, default_batch, default_sem)
+                    if not flat.empty:
+                        regular_long_df = pd.concat([regular_long_df, flat], ignore_index=True)
+        except Exception:
+            text_fallback = re.sub(r"[^\x20-\x7E\r\n\t]", " ", raw_bytes.decode("latin-1", errors="ignore"))
+            lines = [ln for ln in text_fallback.splitlines() if any(sep in ln for sep in ["\t", "|", ","])]
+            if len(lines) > 1:
+                df_doc = pd.read_csv(io.StringIO("\n".join(lines)), sep=None, engine="python")
+                regular_long_df = _normalize_flat_marks_df(df_doc, default_prog, default_batch, default_sem)
+
+        return {
+            "sources": [file_name],
+            "student_meta_df": pd.DataFrame(),
+            "regular_long_df": regular_long_df,
+            "supply_long_df": pd.DataFrame(),
+        }
+
+    return {
+        "sources": [],
+        "student_meta_df": pd.DataFrame(),
+        "regular_long_df": pd.DataFrame(),
+        "supply_long_df": pd.DataFrame(),
+    }
+
+
+def parse_marks_workbook(uploaded_file) -> dict:
+    """
+    Unified marks processor supporting XLSX (multi-sheet or flat), CSV, TXT, and DOCX/DOC.
+    """
+    extracted = _extract_df_from_any_marks_file(uploaded_file)
+    student_meta_df = extracted["student_meta_df"]
+    regular_long_df = extracted["regular_long_df"]
+    supply_long_df = extracted["supply_long_df"]
+
     if not regular_long_df.empty:
         merged_subjects = regular_long_df.copy()
         if not supply_long_df.empty:
@@ -171,14 +337,12 @@ def parse_multi_sheet_workbook(uploaded_file) -> dict:
     else:
         merged_subjects = supply_long_df
 
-    # Map Father Name from Student Data sheet if present
     fname_map = {}
     if not student_meta_df.empty and "REGNO" in student_meta_df.columns:
         for _, srow in student_meta_df.iterrows():
             r_id = str(srow.get("REGNO", "")).strip()
             fname_map[r_id] = str(srow.get("FNAME", "") or "").strip()
 
-    # Compile Semester-wise results per student
     sem_results = []
     if not merged_subjects.empty:
         for (course, batch, sem, regno, sname), grp in merged_subjects.groupby(
@@ -213,7 +377,6 @@ def parse_multi_sheet_workbook(uploaded_file) -> dict:
 
     sem_results_df = pd.DataFrame(sem_results)
 
-    # Calculate Cumulative CGPA across all semesters for each student
     if not sem_results_df.empty:
         cgpa_map = {}
         for regno, s_grp in sem_results_df.groupby("REGNO"):
@@ -227,7 +390,7 @@ def parse_multi_sheet_workbook(uploaded_file) -> dict:
         sem_results_df["CGPA"] = sem_results_df["REGNO"].map(cgpa_map)
 
     return {
-        "sheet_names": sheet_names,
+        "sheet_names": extracted["sources"],
         "student_meta_df": student_meta_df,
         "sem_results_df": sem_results_df,
         "subject_level_df": merged_subjects,
@@ -246,92 +409,95 @@ def render_result_engine_tab(conn: sqlite3.Connection):
     sel_univ = st.selectbox("Select University for Result Processing", univ_options, key="res_univ")
 
     st.divider()
-    st.subheader("Step B: Upload Multi-Sheet Marks Workbook (.xlsx)")
+    st.subheader("Step B: Upload Marks File (.xlsx, .csv, .txt, .docx, .doc)")
     st.caption(
-        "Supports multi-sheet workbooks containing `Student Data`, `Regular_MM_*`, and `Supply_MM_*` sheets. "
-        "Automatically merges Supplementary results over Regular results and calculates Semester SGPA & Cumulative CGPA."
+        "Supports multi-sheet Excel workbooks (`Student Data`, `Regular_MM_*`, `Supply_MM_*`) as well as "
+        "CSV, TXT (tab/pipe/comma-delimited), and Word (.docx/.doc) marks tables."
     )
 
-    uploaded_wb = st.file_uploader(
-        "Upload Multi-Sheet Exam Excel Workbook (e.g., Jan-25 Batch_MCA.xlsx)",
-        type=["xlsx"],
+        uploaded_wb = st.file_uploader(
+        "Upload Exam Marks File (XLSX, CSV, TXT, DOC, DOCX)",
+        type=None,
         key="multi_sheet_marks_uploader",
     )
 
     if uploaded_wb is not None:
-        with st.spinner("Reading all sheets, unpivoting papers, and merging Regular + Supplementary records..."):
-            parsed_wb = parse_multi_sheet_workbook(uploaded_wb)
-
-        st.success(f"Processed **{len(parsed_wb['sheet_names'])} sheets**: {', '.join(parsed_wb['sheet_names'])}")
+        with st.spinner("Reading file, unpivoting papers, and computing SGPA / CGPA..."):
+            parsed_wb = parse_marks_workbook(uploaded_wb)
 
         sem_df = parsed_wb["sem_results_df"]
-        if not sem_df.empty:
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Total Students", sem_df["REGNO"].nunique())
-            c2.metric("Semester Records", len(sem_df))
-            c3.metric("Passed Records", int((sem_df["Backlogs"] == 0).sum()))
-            c4.metric("Pending Backlogs", int((sem_df["Backlogs"] > 0).sum()))
+        if sem_df.empty:
+            st.error("Could not find valid marks columns (such as REGNO, Subject_Code, Grade/Marks, or PAP1C) in the uploaded file.")
+            return
 
-            sem_filter = st.selectbox(
-                "Filter Preview by Semester",
-                ["All Semesters"] + sorted(sem_df["SEM"].unique().tolist()),
-            )
-            preview_df = sem_df if sem_filter == "All Semesters" else sem_df[sem_df["SEM"] == sem_filter]
+        st.success(f"Processed **{len(parsed_wb['sheet_names'])} source(s)**: {', '.join(parsed_wb['sheet_names'])}")
 
-            st.write("### Consolidated Semester Results (Regular + Supplementary Merged)")
-            st.dataframe(
-                preview_df.drop(columns=["Subject_Breakdown"]),
-                use_container_width=True,
-            )
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total Students", sem_df["REGNO"].nunique())
+        c2.metric("Semester Records", len(sem_df))
+        c3.metric("Passed Records", int((sem_df["Backlogs"] == 0).sum()))
+        c4.metric("Pending Backlogs", int((sem_df["Backlogs"] > 0).sum()))
 
-            with st.expander("View Unpivoted Subject-Level Marks & Merged Supplementary Grades"):
-                st.dataframe(parsed_wb["subject_level_df"].head(200), use_container_width=True)
+        sem_filter = st.selectbox(
+            "Filter Preview by Semester",
+            ["All Semesters"] + sorted(sem_df["SEM"].unique().tolist()),
+        )
+        preview_df = sem_df if sem_filter == "All Semesters" else sem_df[sem_df["SEM"] == sem_filter]
 
-            if st.button("Save Consolidated Results to Local Database", type="primary"):
-                saved_count = 0
-                for _, r in sem_df.iterrows():
-                    prev_ver = conn.execute(
-                        """
-                        SELECT MAX(version) FROM compiled_results
-                        WHERE university_name=? AND program=? AND batch=? AND semester=? AND enrollment_no=?
-                        """,
-                        (sel_univ, r["COURSE"], r["BATCH"], r["SEM"], r["REGNO"]),
-                    ).fetchone()[0]
-                    next_ver = (prev_ver or 0) + 1
+        st.write("### Consolidated Semester Results")
+        st.dataframe(
+            preview_df.drop(columns=["Subject_Breakdown"]),
+            use_container_width=True,
+        )
 
-                    conn.execute(
-                        """
-                        INSERT INTO compiled_results (
-                            university_name, program, batch, semester,
-                            enrollment_no, student_name, father_name, version,
-                            total_credits, earned_credits, total_grade_points,
-                            sgpa, cgpa, backlogs, result_status, exam_session, subject_breakdown_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sel_univ,
-                            r["COURSE"],
-                            r["BATCH"],
-                            r["SEM"],
-                            r["REGNO"],
-                            r["SNAME"],
-                            r["FNAME"],
-                            next_ver,
-                            r["Total_Credits"],
-                            r["Earned_Credits"],
-                            r["Total_Grade_Points"],
-                            r["SGPA"],
-                            r["CGPA"],
-                            r["Backlogs"],
-                            r["Result_Status"],
-                            r["Exam_Session"],
-                            r["Subject_Breakdown"],
-                        ),
-                    )
-                    saved_count += 1
+        with st.expander("View Subject-Level Marks & Grades"):
+            st.dataframe(parsed_wb["subject_level_df"].head(200), use_container_width=True)
 
-                conn.commit()
-                st.success(f"Saved {saved_count} consolidated semester result records under {sel_univ}!")
+        if st.button("Save Consolidated Results to Local Database", type="primary"):
+            saved_count = 0
+            for _, r in sem_df.iterrows():
+                prev_ver = conn.execute(
+                    """
+                    SELECT MAX(version) FROM compiled_results
+                    WHERE university_name=? AND program=? AND batch=? AND semester=? AND enrollment_no=?
+                    """,
+                    (sel_univ, r["COURSE"], r["BATCH"], r["SEM"], r["REGNO"]),
+                ).fetchone()[0]
+                next_ver = (prev_ver or 0) + 1
+
+                conn.execute(
+                    """
+                    INSERT INTO compiled_results (
+                        university_name, program, batch, semester,
+                        enrollment_no, student_name, father_name, version,
+                        total_credits, earned_credits, total_grade_points,
+                        sgpa, cgpa, backlogs, result_status, exam_session, subject_breakdown_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sel_univ,
+                        r["COURSE"],
+                        r["BATCH"],
+                        r["SEM"],
+                        r["REGNO"],
+                        r["SNAME"],
+                        r["FNAME"],
+                        next_ver,
+                        r["Total_Credits"],
+                        r["Earned_Credits"],
+                        r["Total_Grade_Points"],
+                        r["SGPA"],
+                        r["CGPA"],
+                        r["Backlogs"],
+                        r["Result_Status"],
+                        r["Exam_Session"],
+                        r["Subject_Breakdown"],
+                    ),
+                )
+                saved_count += 1
+
+            conn.commit()
+            st.success(f"Saved {saved_count} consolidated semester result records under {sel_univ}!")
 
     st.divider()
     st.subheader("Saved Result Ledger in Local Database")

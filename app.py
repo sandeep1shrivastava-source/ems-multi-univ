@@ -5,12 +5,11 @@ import streamlit as st
 from parser_engine import parse_uploaded_scheme
 from pre_exam import render_pre_exam_tab
 from result_engine import render_result_engine_tab
-st.set_page_config(page_title="Multi-University EMS (Local)", layout="wide")
+from report_generator import render_reports_tab
+
+st.set_page_config(page_title="Multi-University EMS", layout="wide")
 
 
-# ==============================================================================
-# 1. LOCAL SQLITE DATABASE SETUP (With Automatic Column Migration)
-# ==============================================================================
 def get_connection():
     conn = sqlite3.connect("ems_local.db", check_same_thread=False)
     conn.execute("""
@@ -34,7 +33,6 @@ def get_connection():
         )
     """)
 
-    # Auto-repair if an older version of ems_local.db exists without new columns
     existing_cols = [row[1] for row in conn.execute("PRAGMA table_info(schemes)").fetchall()]
     required_cols = {
         "university_name": "TEXT DEFAULT 'Unknown University'",
@@ -72,10 +70,7 @@ def get_saved_universities() -> list[str]:
     return sorted(list(set(defaults + existing)))
 
 
-# ==============================================================================
-# 2. MAIN STREAMLIT UI
-# ==============================================================================
-st.title("Multi-University Examination Management System (Local Mode)")
+st.title("Multi-University Examination Management System")
 
 st.sidebar.header("Saved Hierarchy Filter")
 saved_univs = get_saved_universities()
@@ -89,26 +84,23 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 with tab1:
-    st.subheader("Step A: Upload University Criteria Sheet (Excel) or Syllabus (PDF)")
+    st.subheader("Step A: Upload University Criteria or Syllabus (PDF, Excel, CSV, TXT, DOC, DOCX)")
+    # Setting type=None allows ALL file formats (.pdf, .xlsx, .xls, .csv, .txt, .doc, .docx) without browser blocks
     uploaded_doc = st.file_uploader(
-        "Upload Multi-University Criteria Excel OR Single-University Syllabus PDF/Excel",
-        type=["pdf", "xlsx"],
+        "Upload Any Scheme / Syllabus / Criteria Document",
+        type=None,
+        key="scheme_doc_uploader",
     )
 
     parsed = None
     if uploaded_doc is not None:
-        with st.spinner("Scanning document..."):
+        with st.spinner(f"Scanning {uploaded_doc.name}..."):
             parsed = parse_uploaded_scheme(uploaded_doc)
 
-    # --------------------------------------------------------------------------
-    # CASE 1: MULTI-UNIVERSITY CRITERIA MATRIX EXCEL UPLOADED
-    # --------------------------------------------------------------------------
     if parsed and parsed["format_type"] == "MULTI_UNIV_CRITERIA_MATRIX":
         st.success(
             f"Multi-University Examination Criteria Sheet detected! Found **{len(parsed['criteria_df'])} universities**."
         )
-        st.caption("Review or edit the extracted weightages, passing rules, and fees below, then bulk-import all universities at once.")
-
         edited_matrix_df = st.data_editor(
             parsed["criteria_df"],
             num_rows="dynamic",
@@ -117,7 +109,7 @@ with tab1:
 
         m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
-            matrix_program = st.text_input("Apply to Program (or leave 'All Programs')", value="All Programs")
+            matrix_program = st.text_input("Apply to Program", value="All Programs")
         with m_col2:
             matrix_batch = st.text_input("Apply to Batch", value="2025-2026")
         with m_col3:
@@ -166,12 +158,9 @@ with tab1:
                 imported_count += 1
 
             conn.commit()
-            st.success(f"Successfully imported and locked examination schemes for {imported_count} universities!")
+            st.success(f"Successfully imported and locked schemes for {imported_count} universities!")
             st.rerun()
 
-    # --------------------------------------------------------------------------
-    # CASE 2: SINGLE-UNIVERSITY SYLLABUS PDF / EXCEL OR MANUAL ENTRY
-    # --------------------------------------------------------------------------
     else:
         detected_univ = ""
         extracted_df = pd.DataFrame(
@@ -182,8 +171,8 @@ with tab1:
             detected_univ = parsed["university_name"]
             if not parsed["subjects_df"].empty:
                 extracted_df = parsed["subjects_df"]
-            st.success(f"Document scanned! Detected University: **{detected_univ}**")
-            with st.expander("View Raw Top Lines Scanned from Document"):
+            st.success(f"Scanned **{uploaded_doc.name}**! Detected University: **{detected_univ}**")
+            with st.expander("View Raw Lines / Preview Extracted from Document"):
                 st.write(parsed["preview_lines"])
 
         st.divider()
@@ -258,7 +247,7 @@ with tab1:
                 st.rerun()
 
     st.divider()
-    st.subheader("Locked Schemes Stored in Local SQLite (`ems_local.db`)")
+    st.subheader("Locked Schemes Stored in Database")
     if selected_filter_univ == "All Universities":
         saved_df = pd.read_sql_query(
             "SELECT id, university_name, program, batch, specialization, semester, passing_mode, rules_json, created_at FROM schemes ORDER BY id DESC",
@@ -279,4 +268,4 @@ with tab3:
     render_result_engine_tab(conn)
 
 with tab4:
-    st.info("Next Module: Download custom-formatted University Marksheets (PDF) and Tabulation Registers (Excel).")
+    render_reports_tab(conn)

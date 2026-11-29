@@ -111,16 +111,24 @@ def render_pre_exam_tab(conn: sqlite3.Connection):
     )
 
     uploaded_students = st.file_uploader(
-        "Upload Filled Student Roster (.xlsx or .csv)",
-        type=["xlsx", "csv"],
-        key="student_uploader",
+    "Upload Filled Student Roster (.xlsx, .csv, .txt, .docx, .doc)",
+    type=["xlsx", "csv", "txt", "docx", "doc"],
+    key="student_uploader",
     )
 
-    if uploaded_students is not None:
-        if uploaded_students.name.lower().endswith(".csv"):
-            df_students = pd.read_csv(uploaded_students)
-        else:
-            df_students = pd.read_excel(uploaded_students)
+   fname_low = uploaded_students.name.lower()
+if fname_low.endswith(".csv"):
+    df_students = pd.read_csv(uploaded_students)
+elif fname_low.endswith(".txt"):
+    df_students = pd.read_csv(uploaded_students, sep=None, engine="python")
+elif fname_low.endswith((".docx", ".doc")):
+    from docx import Document
+    import io
+    doc = Document(io.BytesIO(uploaded_students.read()))
+    rows = [[c.text.strip() for c in r.cells] for r in doc.tables[0].rows]
+    df_students = pd.DataFrame(rows[1:], columns=rows[0])
+else:
+    df_students = pd.read_excel(uploaded_students)
 
         st.write("### Preview Uploaded Student Data")
         edited_students = st.data_editor(df_students, num_rows="dynamic", use_container_width=True)
