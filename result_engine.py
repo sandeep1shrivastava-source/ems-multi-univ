@@ -126,13 +126,11 @@ def _unpivot_mm_sheet(df: pd.DataFrame, attempt_source: str) -> pd.DataFrame:
 def _normalize_flat_marks_df(df: pd.DataFrame, default_prog: str, default_batch: str, default_sem: str) -> pd.DataFrame:
     """
     Normalizes flat tabular marks files (from CSV, TXT, or DOCX tables) where each row is
-    either a wide PAP1C row OR a standard subject-wise marks row:
-    (REGNO/Enrollment_No, SNAME/Student_Name, Subject_Code, Subject_Name, Credits, Grade or Marks)
+    either a wide PAP1C row OR a standard subject-wise marks row.
     """
     df = df.dropna(how="all").copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    # If it is already in wide PAP1C format (exported as CSV/TXT/DOCX)
     if "PAP1C" in df.columns:
         return _unpivot_mm_sheet(df, "REGULAR")
 
@@ -166,7 +164,6 @@ def _normalize_flat_marks_df(df: pd.DataFrame, default_prog: str, default_batch:
         raw_sem = str(row.get(sem_col, default_sem)).strip() if sem_col else default_sem
         sem_lbl = f"Semester {raw_sem}" if raw_sem.isdigit() else raw_sem
 
-        # Determine grade from Grade column or numeric Marks column
         if gr_col and pd.notna(row.get(gr_col)):
             p_gr = str(row.get(gr_col)).strip().upper()
         elif marks_col and pd.notna(row.get(marks_col)):
@@ -219,10 +216,10 @@ def _extract_df_from_any_marks_file(uploaded_file, default_prog="PROG", default_
     """
     file_name = uploaded_file.name
     lower_name = file_name.lower()
+    raw_bytes = uploaded_file.read()
 
-    # 1. EXCEL (.xlsx)
     if lower_name.endswith(".xlsx"):
-        xls = pd.ExcelFile(uploaded_file)
+        xls = pd.ExcelFile(io.BytesIO(raw_bytes))
         sheet_names = xls.sheet_names
         student_meta_df = pd.DataFrame()
         regular_long_df = pd.DataFrame()
@@ -254,9 +251,9 @@ def _extract_df_from_any_marks_file(uploaded_file, default_prog="PROG", default_
             "supply_long_df": supply_long_df,
         }
 
-    # 2. CSV (.csv)
     elif lower_name.endswith(".csv"):
-        df_csv = pd.read_csv(uploaded_file)
+        text_data = raw_bytes.decode("utf-8", errors="ignore")
+        df_csv = pd.read_csv(io.StringIO(text_data), sep=None, engine="python")
         regular_long_df = _normalize_flat_marks_df(df_csv, default_prog, default_batch, default_sem)
         return {
             "sources": [file_name],
@@ -265,9 +262,8 @@ def _extract_df_from_any_marks_file(uploaded_file, default_prog="PROG", default_
             "supply_long_df": pd.DataFrame(),
         }
 
-    # 3. TEXT (.txt)
     elif lower_name.endswith(".txt"):
-        text_data = uploaded_file.read().decode("utf-8", errors="ignore")
+        text_data = raw_bytes.decode("utf-8", errors="ignore")
         df_txt = pd.read_csv(io.StringIO(text_data), sep=None, engine="python")
         regular_long_df = _normalize_flat_marks_df(df_txt, default_prog, default_batch, default_sem)
         return {
@@ -277,9 +273,7 @@ def _extract_df_from_any_marks_file(uploaded_file, default_prog="PROG", default_
             "supply_long_df": pd.DataFrame(),
         }
 
-    # 4. WORD (.docx / .doc)
     elif lower_name.endswith((".docx", ".doc")):
-        raw_bytes = uploaded_file.read()
         regular_long_df = pd.DataFrame()
         try:
             doc = Document(io.BytesIO(raw_bytes))
@@ -415,7 +409,7 @@ def render_result_engine_tab(conn: sqlite3.Connection):
         "CSV, TXT (tab/pipe/comma-delimited), and Word (.docx/.doc) marks tables."
     )
 
-        uploaded_wb = st.file_uploader(
+    uploaded_wb = st.file_uploader(
         "Upload Exam Marks File (XLSX, CSV, TXT, DOC, DOCX)",
         type=None,
         key="multi_sheet_marks_uploader",
