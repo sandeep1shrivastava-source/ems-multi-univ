@@ -28,7 +28,7 @@ def extract_university_name(text_lines: list[str], file_name: str = "") -> str:
             )
             return cleaned.title() if cleaned.isupper() else cleaned
 
-    base = re.sub(r"\.(pdf|xlsx|csv|txt|docx|doc)$", "", file_name, flags=re.I).replace("_", " ").strip()
+    base = re.sub(r"\.(pdf|xlsx|xls|csv|txt|docx|doc)$", "", file_name, flags=re.I).replace("_", " ").strip()
     return f"University ({base})" if base else "Unknown University (Please Enter)"
 
 
@@ -110,10 +110,7 @@ def _process_tabular_dataframe(df: pd.DataFrame, file_name: str, fallback_lines:
 def _parse_text_lines_to_subjects(lines: list[str]) -> pd.DataFrame:
     """
     Extracts subject rows from plain text or Word paragraphs.
-    Supports delimiter-separated lines (CSV/TSV/pipe) OR regex patterns like:
-    'CS-101 Operating Systems 4 30 70'
     """
-    # 1. Try delimited lines (tab, pipe, or comma)
     delimited_rows = []
     for ln in lines:
         for sep in ["\t", "|", ","]:
@@ -127,10 +124,13 @@ def _parse_text_lines_to_subjects(lines: list[str]) -> pd.DataFrame:
         max_cols = max(len(r) for r in delimited_rows)
         padded = [r + [""] * (max_cols - len(r)) for r in delimited_rows]
         base_cols = ["Subject Code", "Subject Name", "Credits", "Internal Max", "External Max", "Min Pass"]
-        col_names = base_cols[:max_cols] if max_cols <= len(base_cols) else base_cols + [f"Col_{i}" for i in range(len(base_cols), max_cols)]
+        col_names = (
+            base_cols[:max_cols]
+            if max_cols <= len(base_cols)
+            else base_cols + [f"Col_{i}" for i in range(len(base_cols), max_cols)]
+        )
         return pd.DataFrame(padded, columns=col_names)
 
-    # 2. Fallback regex extraction for lines starting with a subject code (e.g., MC-101 Operating Systems 4)
     regex_rows = []
     pattern = re.compile(r"^([A-Z]{2,6}[- ]?\d{2,4})\s+(.+?)(?:\s+(\d+(?:\.\d+)?))?$", re.I)
     for ln in lines:
@@ -154,11 +154,12 @@ def parse_uploaded_scheme(uploaded_file) -> dict:
     """
     file_name = uploaded_file.name
     lower_name = file_name.lower()
+    raw_bytes = uploaded_file.getvalue()
     raw_lines = []
 
-    # 1. EXCEL (.xlsx)
-    if lower_name.endswith(".xlsx"):
-        wb = openpyxl.load_workbook(uploaded_file, data_only=True)
+    # 1. EXCEL (.xlsx / .xls)
+    if lower_name.endswith((".xlsx", ".xls")):
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
         sheet = wb.active
         rows_data = list(sheet.iter_rows(values_only=True))
 
@@ -175,18 +176,16 @@ def parse_uploaded_scheme(uploaded_file) -> dict:
 
     # 2. CSV (.csv)
     elif lower_name.endswith(".csv"):
-        raw_bytes = uploaded_file.read()
         text_content = raw_bytes.decode("utf-8", errors="ignore")
         raw_lines = [ln for ln in text_content.splitlines() if ln.strip()]
-        df = pd.read_csv(io.StringIO(text_content))
+        df = pd.read_csv(io.StringIO(text_content), sep=None, engine="python")
         return _process_tabular_dataframe(df, file_name, raw_lines)
 
     # 3. PLAIN TEXT (.txt)
     elif lower_name.endswith(".txt"):
-        text_content = uploaded_file.read().decode("utf-8", errors="ignore")
+        text_content = raw_bytes.decode("utf-8", errors="ignore")
         raw_lines = [ln.strip() for ln in text_content.splitlines() if ln.strip()]
 
-        # Check if TXT is actually tab/pipe/comma separated table
         if raw_lines and any(sep in raw_lines[0] for sep in ["\t", "|", ","]):
             try:
                 df = pd.read_csv(io.StringIO(text_content), sep=None, engine="python")
@@ -206,12 +205,10 @@ def parse_uploaded_scheme(uploaded_file) -> dict:
 
     # 4. WORD DOCUMENTS (.docx / .doc)
     elif lower_name.endswith((".docx", ".doc")):
-        raw_bytes = uploaded_file.read()
         try:
             doc = Document(io.BytesIO(raw_bytes))
             raw_lines = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
 
-            # Extract tables from DOCX first
             all_tables_df = pd.DataFrame()
             for tbl in doc.tables:
                 rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
@@ -231,7 +228,6 @@ def parse_uploaded_scheme(uploaded_file) -> dict:
                 "preview_lines": raw_lines[:15],
             }
         except Exception:
-            # Fallback text extraction for legacy binary .doc files
             text_fallback = re.sub(r"[^\x20-\x7E\r\n\t]", " ", raw_bytes.decode("latin-1", errors="ignore"))
             raw_lines = [ln.strip() for ln in text_fallback.splitlines() if len(ln.strip()) > 3]
             subjects_df = _parse_text_lines_to_subjects(raw_lines)
@@ -243,21 +239,34 @@ def parse_uploaded_scheme(uploaded_file) -> dict:
                 "preview_lines": raw_lines[:15],
             }
 
-    # 5. PDF (.pdf)
+    # 5. PDF (.pdf) — Keep strong page reference + safe tab.extract() to avoid PyMuPDF weakref GC bug
     elif lower_name.endswith(".pdf"):
-        doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
         subjects_df = pd.DataFrame()
 
-        for page_num in range(len(doc)):
-            page_text = doc[page_num].get_text("text")
-            if page_num < 3:
-                raw_lines.extend([ln for ln in page_text.splitlines() if ln.strip()])
+        try:
+            for page_num in range(len(doc)):
+                page = doc[page_num]
+                page_text = page.get_text("text")
+                if page_num < 3:
+                    raw_lines.extend([ln for ln in page_text.splitlines() if ln.strip()])
 
-            tables = doc[page_num].find_tables()
-            for tab in tables:
-                t_df = tab.to_pandas()
-                if not t_df.empty and len(t_df.columns) >= 3:
-                    subjects_df = pd.concat([subjects_df, t_df], ignore_index=True)
+                tables = page.find_tables()
+                for tab in tables:
+                    rows = tab.extract()
+                    if rows and len(rows) > 1 and len(rows[0]) >= 3:
+                        clean_headers = [
+                            str(h).replace("\n", " ").strip() if h else f"Col_{i}"
+                            for i, h in enumerate(rows[0])
+                        ]
+                        clean_rows = [
+                            [str(c).replace("\n", " ").strip() if c is not None else "" for c in r]
+                            for r in rows[1:]
+                        ]
+                        t_df = pd.DataFrame(clean_rows, columns=clean_headers)
+                        subjects_df = pd.concat([subjects_df, t_df], ignore_index=True)
+        finally:
+            doc.close()
 
         return {
             "format_type": "SINGLE_UNIV_SUBJECT_SHEET",

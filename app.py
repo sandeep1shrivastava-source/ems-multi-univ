@@ -6,6 +6,8 @@ from parser_engine import parse_uploaded_scheme
 from pre_exam import render_pre_exam_tab
 from result_engine import render_result_engine_tab
 from report_generator import render_reports_tab
+from question_bank import render_question_bank_tab
+from doc_segregator import render_doc_segregator_tab
 
 st.set_page_config(page_title="Multi-University EMS", layout="wide")
 
@@ -76,16 +78,17 @@ st.sidebar.header("Saved Hierarchy Filter")
 saved_univs = get_saved_universities()
 selected_filter_univ = st.sidebar.selectbox("Filter by University", ["All Universities"] + saved_univs)
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "1. Document Upload & Scheme Setup",
     "2. Pre & Conduct Exam",
     "3. Marks & Result Engine",
     "4. Custom University Reports",
+    "5. Question Bank & Paper Generator",
+    "6. Drive Document Segregator (SLM/MCQ/FAQ)",
 ])
 
 with tab1:
     st.subheader("Step A: Upload University Criteria or Syllabus (PDF, Excel, CSV, TXT, DOC, DOCX)")
-    # Setting type=None allows ALL file formats (.pdf, .xlsx, .xls, .csv, .txt, .doc, .docx) without browser blocks
     uploaded_doc = st.file_uploader(
         "Upload Any Scheme / Syllabus / Criteria Document",
         type=None,
@@ -269,3 +272,9 @@ with tab3:
 
 with tab4:
     render_reports_tab(conn)
+
+with tab5:
+    render_question_bank_tab(conn)
+
+with tab6:
+    render_doc_segregator_tab(conn)

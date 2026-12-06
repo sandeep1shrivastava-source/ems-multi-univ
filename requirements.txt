@@ -5,3 +5,6 @@ pymupdf
 openpyxl
 fpdf2
 python-docx
+google-api-python-client
+google-auth
+gspread

@@ -1,0 +1,790 @@
+import io
+import json
+import os
+import re
+import sqlite3
+from datetime import datetime
+import gspread
+import pandas as pd
+import streamlit as st
+from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
+
+SCOPES = [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+DOC_CATEGORIES = [
+    "SLM (Self-Learning Material)",
+    "MCQ (Question Bank)",
+    "FAQ (Frequently Asked Questions)",
+    "Syllabus & Scheme",
+    "Previous Year Papers (PYQ)",
+    "Assignments & Lab Manuals",
+    "Other Academic Documents",
+]
+
+
+def init_doc_repo_table(conn: sqlite3.Connection):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS academic_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            university_name TEXT NOT NULL,
+            batch TEXT NOT NULL,
+            program TEXT NOT NULL,
+            semester TEXT NOT NULL,
+            subject_code TEXT DEFAULT '',
+            doc_category TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            drive_file_id TEXT DEFAULT '',
+            drive_view_link TEXT DEFAULT '',
+            drive_folder_path TEXT DEFAULT '',
+            uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.commit()
+
+
+def _get_google_clients():
+    creds = None
+    root_folder_id = ""
+    sheet_id = ""
+
+    try:
+        if "gcp_service_account" in st.secrets:
+            creds = Credentials.from_service_account_info(
+                dict(st.secrets["gcp_service_account"]), scopes=SCOPES
+            )
+            root_folder_id = st.secrets.get("gdrive_root_folder_id", "")
+            sheet_id = st.secrets.get("gsheet_index_id", "")
+    except Exception:
+        pass
+
+    if creds is None and os.path.exists("gdrive_credentials.json"):
+        try:
+            creds = Credentials.from_service_account_file("gdrive_credentials.json", scopes=SCOPES)
+        except Exception:
+            creds = None
+
+    if os.path.exists("gdrive_config.json"):
+        try:
+            with open("gdrive_config.json", "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                root_folder_id = root_folder_id or cfg.get("gdrive_root_folder_id", "")
+                sheet_id = sheet_id or cfg.get("gsheet_index_id", "")
+        except Exception:
+            pass
+
+    if not creds:
+        return None, None, root_folder_id, sheet_id
+
+    drive_service = build("drive", "v3", credentials=creds)
+    gc = gspread.authorize(creds)
+    return drive_service, gc, root_folder_id, sheet_id
+
+    if not creds:
+        return None, None, "", ""
+
+    drive_service = build("drive", "v3", credentials=creds)
+    gc = gspread.authorize(creds)
+    return drive_service, gc, root_folder_id, sheet_id
+
+
+def extract_drive_folder_id(url_or_id: str) -> str:
+    """Extracts the Folder ID from any Google Drive folder URL or raw ID string."""
+    txt = url_or_id.strip()
+    m = re.search(r"/folders/([a-zA-Z0-9_-]+)", txt)
+    if m:
+        return m.group(1)
+    m_id = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", txt)
+    if m_id:
+        return m_id.group(1)
+    return txt
+
+
+def _classify_scanned_item(
+    file_name: str,
+    rel_path: str,
+    known_univs: list[str],
+    default_univ: str,
+    default_batch: str,
+    default_prog: str,
+    default_sem: str,
+) -> dict:
+    """
+    Infers University, Batch, Program, Semester, Subject Code, and Category
+    from the file's Drive subfolder path and filename.
+    """
+    combined = f"{rel_path} {file_name}".lower()
+
+    # 1. Category Detection
+    if any(k in combined for k in ["mcq", "question bank", "qb", "question_bank", "objective"]):
+        cat = "MCQ"
+    elif any(k in combined for k in ["slm", "self learning", "study material", "handout", "module", "notes", "unit"]):
+        cat = "SLM"
+    elif any(k in combined for k in ["faq", "frequently asked"]):
+        cat = "FAQ"
+    elif any(k in combined for k in ["syllabus", "scheme", "curriculum", "ordinance"]):
+        cat = "Syllabus & Scheme"
+    elif any(k in combined for k in ["pyq", "previous year", "past paper", "old paper", "model paper"]):
+        cat = "Previous Year Papers (PYQ)"
+    elif any(k in combined for k in ["assignment", "lab", "practical"]):
+        cat = "Assignments & Lab Manuals"
+    else:
+        cat = "Other Academic Documents"
+
+    # 2. University Detection
+    det_univ = default_univ
+    for u in known_univs:
+        if u.lower() in combined:
+            det_univ = u
+            break
+
+    # 3. Batch Detection (e.g., 2025-26, 2025-2026, Jan-25, July-2025)
+    det_batch = default_batch
+    m_batch = re.search(r"\b(20\d{2}[-_](?:20)?\d{2}|(?:jan|jul|july|aug|sep)[-_ ]?\d{2,4})\b", combined, re.I)
+    if m_batch:
+        det_batch = m_batch.group(1).upper()
+
+    # 4. Program Detection
+    det_prog = default_prog
+    prog_patterns = [
+        (r"\bmca\b", "MCA"),
+        (r"\bmba\b", "MBA"),
+        (r"\bb\.?tech\b", "B.Tech"),
+        (r"\bm\.?tech\b", "M.Tech"),
+        (r"\bbca\b", "BCA"),
+        (r"\bbba\b", "BBA"),
+        (r"\bm\.?sc\b", "M.Sc"),
+        (r"\bb\.?sc\b", "B.Sc"),
+        (r"\bm\.?com\b", "M.Com"),
+        (r"\bb\.?com\b", "B.Com"),
+        (r"\bma\b", "MA"),
+        (r"\bba\b", "BA"),
+    ]
+    for pat, label in prog_patterns:
+        if re.search(pat, combined, re.I):
+            det_prog = label
+            break
+
+    # 5. Semester Detection
+    det_sem = default_sem
+    m_sem = re.search(r"\bsem(?:ester)?[-_ ]*([1-8]|i{1,3}|iv|v|vi{1,3})\b", combined, re.I)
+    if m_sem:
+        raw_s = m_sem.group(1).upper()
+        roman_map = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6", "VII": "7", "VIII": "8"}
+        num_s = roman_map.get(raw_s, raw_s)
+        det_sem = f"Semester {num_s}"
+
+    # 6. Subject Code Detection (e.g., CS-101, MCA102)
+    m_code = re.search(r"\b([A-Z]{2,5}[-_]?\d{3,4})\b", f"{rel_path} {file_name}", re.I)
+    det_code = m_code.group(1).upper() if m_code else ""
+
+    return {
+        "University": det_univ,
+        "Batch": det_batch,
+        "Program": det_prog,
+        "Semester": det_sem,
+        "Subject Code": det_code,
+        "Category": cat,
+    }
+
+
+def scan_google_drive_folder_recursive(
+    drive_service,
+    source_folder_id: str,
+    known_univs: list[str],
+    default_univ: str,
+    default_batch: str,
+    default_prog: str,
+    default_sem: str,
+    max_files: int = 500,
+) -> pd.DataFrame:
+    """
+    Recursively crawls a Google Drive folder link and returns a classified DataFrame
+    of all discovered documents ready for review and auto-segregation.
+    """
+    discovered = []
+    queue = [(source_folder_id, "")]
+
+    while queue and len(discovered) < max_files:
+        curr_id, curr_path = queue.pop(0)
+        page_token = None
+
+        while True:
+            resp = (
+                drive_service.files()
+                .list(
+                    q=f"'{curr_id}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType, webViewLink, size)",
+                    pageSize=100,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            items = resp.get("files", [])
+            for item in items:
+                if item["mimeType"] == "application/vnd.google-apps.folder":
+                    next_path = f"{curr_path}/{item['name']}" if curr_path else item["name"]
+                    queue.append((item["id"], next_path))
+                else:
+                    meta = _classify_scanned_item(
+                        item["name"],
+                        curr_path,
+                        known_univs,
+                        default_univ,
+                        default_batch,
+                        default_prog,
+                        default_sem,
+                    )
+                    discovered.append({
+                        "Include": True,
+                        "File Name": item["name"],
+                        "Source Subfolder": curr_path or "/",
+                        "University": meta["University"],
+                        "Batch": meta["Batch"],
+                        "Program": meta["Program"],
+                        "Semester": meta["Semester"],
+                        "Subject Code": meta["Subject Code"],
+                        "Category": meta["Category"],
+                        "Source File ID": item["id"],
+                        "Source Link": item.get("webViewLink", ""),
+                    })
+                    if len(discovered) >= max_files:
+                        break
+
+            page_token = resp.get("nextPageToken")
+            if not page_token or len(discovered) >= max_files:
+                break
+
+    return pd.DataFrame(discovered)
+
+
+def _get_or_create_folder(drive_service, folder_name: str, parent_id: str) -> str:
+    safe_name = folder_name.replace("'", "\\'")
+    query = (
+        f"name = '{safe_name}' and '{parent_id}' in parents "
+        "and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    results = (
+        drive_service.files()
+        .list(q=query, fields="files(id, name)", supportsAllDrives=True, includeItemsFromAllDrives=True)
+        .execute()
+    )
+    files = results.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    file_metadata = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = (
+        drive_service.files()
+        .create(body=file_metadata, fields="id", supportsAllDrives=True)
+        .execute()
+    )
+    return folder.get("id")
+
+
+def _append_rows_to_master_sheet(gc, sheet_id: str, rows_to_add: list[list]):
+    if not gc or not sheet_id or not rows_to_add:
+        return
+    try:
+        sh = gc.open_by_key(sheet_id)
+        ws = sh.sheet1
+        if not ws.row_values(1):
+            ws.append_row([
+                "Timestamp",
+                "University",
+                "Batch",
+                "Program",
+                "Semester",
+                "Subject Code",
+                "Category",
+                "File Name",
+                "Folder Path",
+                "Google Drive Link",
+            ])
+        ws.append_rows(rows_to_add, value_input_option="USER_ENTERED")
+    except Exception as e:
+        st.warning(f"Saved in Drive/DB, but Google Sheet index update failed: {e}")
+
+
+def segregate_scanned_drive_files(
+    conn: sqlite3.Connection,
+    drive_service,
+    gc,
+    root_folder_id: str,
+    sheet_id: str,
+    selected_df: pd.DataFrame,
+    copy_to_target_drive: bool = True,
+) -> int:
+    """
+    Either server-side copies each scanned file into University/Batch/Program/Semester/Category
+    on target Google Drive OR indexes its existing Drive URL directly.
+    """
+    sheet_batch_rows = []
+    processed = 0
+    progress = st.progress(0)
+    total = len(selected_df)
+
+    for idx, (_, row) in enumerate(selected_df.iterrows()):
+        univ = str(row["University"]).strip()
+        batch = str(row["Batch"]).strip()
+        prog = str(row["Program"]).strip()
+        sem = str(row["Semester"]).strip()
+        scode = str(row.get("Subject Code", "") or "").strip()
+        cat = str(row["Category"]).split(" (")[0].strip()
+        fname = str(row["File Name"]).strip()
+        src_file_id = str(row["Source File ID"]).strip()
+        final_link = str(row["Source Link"]).strip()
+        final_file_id = src_file_id
+
+        path_parts = [univ, batch, prog, sem, cat]
+        folder_path_str = " / ".join(path_parts)
+
+        if copy_to_target_drive and root_folder_id:
+            curr_parent = root_folder_id
+            for part in path_parts:
+                curr_parent = _get_or_create_folder(drive_service, part, curr_parent)
+
+            copied = (
+                drive_service.files()
+                .copy(
+                    fileId=src_file_id,
+                    body={"name": fname, "parents": [curr_parent]},
+                    fields="id, webViewLink",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            final_file_id = copied.get("id", src_file_id)
+            final_link = copied.get("webViewLink", final_link)
+
+            try:
+                drive_service.permissions().create(
+                    fileId=final_file_id,
+                    body={"type": "anyone", "role": "reader"},
+                ).execute()
+            except Exception:
+                pass
+
+        conn.execute(
+            """
+            INSERT INTO academic_documents (
+                university_name, batch, program, semester, subject_code,
+                doc_category, file_name, drive_file_id, drive_view_link, drive_folder_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (univ, batch, prog, sem, scode, cat, fname, final_file_id, final_link, folder_path_str),
+        )
+
+        sheet_batch_rows.append([
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            univ,
+            batch,
+            prog,
+            sem,
+            scode,
+            cat,
+            fname,
+            folder_path_str,
+            final_link,
+        ])
+        processed += 1
+        progress.progress((idx + 1) / total)
+
+    conn.commit()
+    _append_rows_to_master_sheet(gc, sheet_id, sheet_batch_rows)
+    return processed
+
+
+def upload_and_segregate_to_drive(
+    drive_service,
+    gc,
+    root_folder_id: str,
+    sheet_id: str,
+    university: str,
+    batch: str,
+    program: str,
+    semester: str,
+    category: str,
+    subject_code: str,
+    uploaded_file,
+) -> dict:
+    short_cat = category.split(" (")[0].strip()
+    curr_parent = root_folder_id
+    path_parts = [university, batch, program, semester, short_cat]
+    for part in path_parts:
+        curr_parent = _get_or_create_folder(drive_service, part.strip(), curr_parent)
+
+    file_metadata = {"name": uploaded_file.name, "parents": [curr_parent]}
+    media = MediaIoBaseUpload(
+        io.BytesIO(uploaded_file.getvalue()),
+        mimetype=uploaded_file.type or "application/octet-stream",
+        resumable=True,
+    )
+    created_file = (
+        drive_service.files()
+        .create(body=file_metadata, media_body=media, fields="id, webViewLink", supportsAllDrives=True)
+        .execute()
+    )
+    file_id = created_file.get("id")
+    view_link = created_file.get("webViewLink")
+
+    try:
+        drive_service.permissions().create(
+            fileId=file_id,
+            body={"type": "anyone", "role": "reader"},
+        ).execute()
+    except Exception:
+        pass
+
+    folder_path_str = " / ".join(path_parts)
+    _append_rows_to_master_sheet(
+        gc,
+        sheet_id,
+        [[
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            university,
+            batch,
+            program,
+            semester,
+            subject_code,
+            short_cat,
+            uploaded_file.name,
+            folder_path_str,
+            view_link,
+        ]],
+    )
+    return {"file_id": file_id, "view_link": view_link, "folder_path": folder_path_str}
+
+
+def _load_repository_dataframe(conn: sqlite3.Connection, gc, sheet_id: str) -> pd.DataFrame:
+    repo_df = pd.DataFrame()
+    if gc and sheet_id:
+        try:
+            ws = gc.open_by_key(sheet_id).sheet1
+            records = ws.get_all_records()
+            if records:
+                repo_df = pd.DataFrame(records)
+        except Exception:
+            pass
+
+    if repo_df.empty:
+        repo_df = pd.read_sql_query(
+            """
+            SELECT uploaded_at AS Timestamp, university_name AS University, batch AS Batch,
+                   program AS Program, semester AS Semester, subject_code AS "Subject Code",
+                   doc_category AS Category, file_name AS "File Name",
+                   drive_folder_path AS "Folder Path", drive_view_link AS "Google Drive Link"
+            FROM academic_documents
+            ORDER BY id DESC
+            """,
+            conn,
+        )
+    return repo_df
+
+
+def render_doc_segregator_tab(conn: sqlite3.Connection):
+    init_doc_repo_table(conn)
+    st.subheader("Google Drive Auto-Scanner, Document Segregator & Repository")
+
+    drive_service, gc, root_folder_id, sheet_id = _get_google_clients()
+
+    if not drive_service:
+        with st.expander("Configure Google Drive Credentials & Target IDs", expanded=True):
+            st.info(
+                "Place your Service Account JSON as `gdrive_credentials.json` in `C:\\Projects\\ems-multi-univ` "
+                "(or add `[gcp_service_account]` in Streamlit Cloud Secrets), then enter your Destination Folder & Sheet IDs."
+            )
+            c_id1, c_id2 = st.columns(2)
+            in_root = c_id1.text_input("Destination Google Drive Root Folder ID", value=root_folder_id)
+            in_sheet = c_id2.text_input("Master Index Google Sheet ID", value=sheet_id)
+            if st.button("Save Google Drive Configuration"):
+                with open("gdrive_config.json", "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"gdrive_root_folder_id": in_root.strip(), "gsheet_index_id": in_sheet.strip()},
+                        f,
+                    )
+                st.success("Saved Drive configuration! Refreshing...")
+                st.rerun()
+
+    schemes_df = pd.read_sql_query(
+        "SELECT DISTINCT university_name, batch, program, semester FROM schemes ORDER BY university_name",
+        conn,
+    )
+    univ_opts = schemes_df["university_name"].unique().tolist() if not schemes_df.empty else ["Andhra University"]
+
+    scan_tab, up_tab, report_tab, browse_tab = st.tabs([
+        "1. Auto-Scan Google Drive Link & Segregate",
+        "2. Manual Upload & Segregate",
+        "3. Inventory & Availability Report (SLM / QB / FAQ)",
+        "4. Dropdown Document Explorer",
+    ])
+
+    # --------------------------------------------------------------------------
+    # TAB 1: PASTE GOOGLE DRIVE LINK -> AUTO-SCAN -> AUTO-SEGREGATE
+    # --------------------------------------------------------------------------
+    with scan_tab:
+        st.write("### Paste Any Shared Google Drive Folder Link to Scan & Auto-Segregate")
+        st.caption(
+            "The scanner crawls all subfolders inside your shared Drive link, auto-detects University, Batch, Program, "
+            "Semester, and Category (SLM, MCQ, FAQ, Syllabus, PYQ), and copies/organizes them into your structured Drive."
+        )
+
+        src_link_input = st.text_input(
+            "Paste Source Google Drive Folder Link (or Folder ID)",
+            placeholder="https://drive.google.com/drive/folders/1aBcDeFgHiJkLmNoPqRsTuVwXyZ...",
+        )
+
+        d1, d2, d3, d4 = st.columns(4)
+        def_univ = d1.selectbox("Fallback University (if not in filename)", univ_opts, key="scan_def_u")
+        def_batch = d2.text_input("Fallback Batch", value="2025-2026", key="scan_def_b")
+        def_prog = d3.text_input("Fallback Program", value="MCA", key="scan_def_p")
+        def_sem = d4.selectbox(
+            "Fallback Semester",
+            ["Semester 1", "Semester 2", "Semester 3", "Semester 4", "Semester 5", "Semester 6"],
+            key="scan_def_s",
+        )
+
+        if st.button("Scan Google Drive Folder Link", type="primary"):
+            if not drive_service:
+                st.error("Google Drive API credentials are not configured yet.")
+            elif not src_link_input.strip():
+                st.warning("Please paste a valid Google Drive folder link.")
+            else:
+                folder_id = extract_drive_folder_id(src_link_input)
+                with st.spinner("Scanning Google Drive folder & classifying documents..."):
+                    try:
+                        scanned_df = scan_google_drive_folder_recursive(
+                            drive_service,
+                            folder_id,
+                            univ_opts,
+                            def_univ,
+                            def_batch,
+                            def_prog,
+                            def_sem,
+                        )
+                        st.session_state["scanned_drive_df"] = scanned_df
+                    except Exception as e:
+                        st.error(
+                            f"Unable to read folder `{folder_id}`. Ensure the folder is shared with your Service Account "
+                            f"or set to 'Anyone with the link can view'. Details: {e}"
+                        )
+
+        if "scanned_drive_df" in st.session_state:
+            s_df = st.session_state["scanned_drive_df"]
+            if s_df.empty:
+                st.warning("No files were found inside that Google Drive folder link.")
+            else:
+                st.success(f"Discovered **{len(s_df)} documents**! Review or edit auto-detected tags below before segregating:")
+                edited_scan_df = st.data_editor(
+                    s_df,
+                    column_config={
+                        "Include": st.column_config.CheckboxColumn("Select", default=True),
+                        "Category": st.column_config.SelectboxColumn(
+                            "Category",
+                            options=["SLM", "MCQ", "FAQ", "Syllabus & Scheme", "Previous Year Papers (PYQ)", "Assignments & Lab Manuals", "Other Academic Documents"],
+                        ),
+                        "Source Link": st.column_config.LinkColumn("Preview", display_text="Open"),
+                    },
+                    use_container_width=True,
+                )
+
+                action_mode = st.radio(
+                    "Segregation Action:",
+                    [
+                        "Copy into Structured Target Drive Folders (University/Batch/Program/Sem/Category) & Index",
+                        "Index Existing Drive Links Only (Do Not Duplicate Files)",
+                    ],
+                    horizontal=True,
+                )
+
+                if st.button("Execute Auto-Segregation Now", type="primary"):
+                    chosen_rows = edited_scan_df[edited_scan_df["Include"] == True]
+                    if chosen_rows.empty:
+                        st.warning("Select at least one document row.")
+                    else:
+                        copy_flag = action_mode.startswith("Copy")
+                        count = segregate_scanned_drive_files(
+                            conn,
+                            drive_service,
+                            gc,
+                            root_folder_id,
+                            sheet_id,
+                            chosen_rows,
+                            copy_to_target_drive=copy_flag,
+                        )
+                        st.success(
+                            f"Auto-segregated **{count} documents**! They are now live in Tab 3 (Inventory Report) and Tab 4 (Dropdown Explorer)."
+                        )
+
+    # --------------------------------------------------------------------------
+    # TAB 2: MANUAL UPLOAD FROM COMPUTER
+    # --------------------------------------------------------------------------
+    with up_tab:
+        st.write("### Manual Upload from Local Computer")
+        h1, h2, h3, h4 = st.columns(4)
+        with h1:
+            sel_univ = st.selectbox("University", univ_opts + ["+ Other University"], key="seg_univ")
+            if sel_univ == "+ Other University":
+                sel_univ = st.text_input("Enter University Name", value="New University")
+        with h2:
+            sel_batch = st.text_input("Batch", value="2025-2026", key="seg_batch")
+        with h3:
+            sel_prog = st.text_input("Program", value="MCA", key="seg_prog")
+        with h4:
+            sel_sem = st.selectbox(
+                "Semester",
+                ["Semester 1", "Semester 2", "Semester 3", "Semester 4", "Semester 5", "Semester 6"],
+                key="seg_sem",
+            )
+
+        d1, d2 = st.columns(2)
+        sel_cat = d1.selectbox("Document Category", DOC_CATEGORIES, key="seg_cat")
+        sub_code = d2.text_input("Subject Code (Optional)", value="", key="seg_code")
+
+        files_to_segregate = st.file_uploader(
+            "Select Files to Upload & Segregate",
+            type=None,
+            accept_multiple_files=True,
+            key="seg_multi_files",
+        )
+
+        if files_to_segregate and st.button("Upload & Segregate Files", type="primary"):
+            if not drive_service or not root_folder_id:
+                st.error("Please configure Google Drive credentials and Destination Root Folder ID first.")
+            else:
+                for f_obj in files_to_segregate:
+                    res = upload_and_segregate_to_drive(
+                        drive_service,
+                        gc,
+                        root_folder_id,
+                        sheet_id,
+                        sel_univ,
+                        sel_batch,
+                        sel_prog,
+                        sel_sem,
+                        sel_cat,
+                        sub_code.strip(),
+                        f_obj,
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO academic_documents (
+                            university_name, batch, program, semester, subject_code,
+                            doc_category, file_name, drive_file_id, drive_view_link, drive_folder_path
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sel_univ,
+                            sel_batch,
+                            sel_prog,
+                            sel_sem,
+                            sub_code.strip(),
+                            sel_cat.split(" (")[0],
+                            f_obj.name,
+                            res["file_id"],
+                            res["view_link"],
+                            res["folder_path"],
+                        ),
+                    )
+                conn.commit()
+                st.success(f"Uploaded and segregated {len(files_to_segregate)} file(s)!")
+
+    # --------------------------------------------------------------------------
+    # TAB 3: INVENTORY & AVAILABILITY REPORT (SLM / QB / FAQ COUNTS)
+    # --------------------------------------------------------------------------
+    with report_tab:
+        st.write("### Academic Document & Question Bank Availability Report")
+        full_repo_df = _load_repository_dataframe(conn, gc, sheet_id)
+
+        if full_repo_df.empty:
+            st.info("No segregated documents yet. Scan a Drive link in Tab 1 or upload files in Tab 2.")
+        else:
+            tot_docs = len(full_repo_df)
+            slm_cnt = int((full_repo_df["Category"].astype(str).str.upper() == "SLM").sum())
+            mcq_cnt = int((full_repo_df["Category"].astype(str).str.upper() == "MCQ").sum())
+            faq_cnt = int((full_repo_df["Category"].astype(str).str.upper() == "FAQ").sum())
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Total Segregated Docs", tot_docs)
+            k2.metric("SLM Documents", slm_cnt)
+            k3.metric("MCQ / QB Files", mcq_cnt)
+            k4.metric("FAQ Documents", faq_cnt)
+
+            matrix_df = (
+                full_repo_df.pivot_table(
+                    index=["University", "Batch", "Program", "Semester"],
+                    columns="Category",
+                    values="File Name",
+                    aggfunc="count",
+                    fill_value=0,
+                )
+                .reset_index()
+            )
+            cat_cols = [c for c in matrix_df.columns if c not in ["University", "Batch", "Program", "Semester"]]
+            matrix_df["Total Documents"] = matrix_df[cat_cols].sum(axis=1)
+            st.dataframe(matrix_df, use_container_width=True)
+
+            inv_buf = io.BytesIO()
+            with pd.ExcelWriter(inv_buf, engine="openpyxl") as writer:
+                matrix_df.to_excel(writer, index=False, sheet_name="Availability_Matrix")
+                full_repo_df.to_excel(writer, index=False, sheet_name="Full_Link_Directory")
+            st.download_button(
+                label="Download Availability & Link Report (.xlsx)",
+                data=inv_buf.getvalue(),
+                file_name="Academic_Document_Inventory_Report.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+    # --------------------------------------------------------------------------
+    # TAB 4: DROPDOWN VISIBILITY & ACCESSIBILITY EXPLORER
+    # --------------------------------------------------------------------------
+    with browse_tab:
+        st.write("### Fetch Segregated Documents via Dropdowns")
+        repo_df = _load_repository_dataframe(conn, gc, sheet_id)
+
+        if repo_df.empty:
+            st.info("No documents available yet. Scan a Drive link in Tab 1 first.")
+            return
+
+        f1, f2, f3, f4, f5 = st.columns(5)
+        with f1:
+            f_univ = st.selectbox("University", ["All"] + sorted(repo_df["University"].astype(str).unique().tolist()), key="br_u")
+            if f_univ != "All":
+                repo_df = repo_df[repo_df["University"].astype(str) == f_univ]
+        with f2:
+            f_batch = st.selectbox("Batch", ["All"] + sorted(repo_df["Batch"].astype(str).unique().tolist()), key="br_b")
+            if f_batch != "All":
+                repo_df = repo_df[repo_df["Batch"].astype(str) == f_batch]
+        with f3:
+            f_prog = st.selectbox("Program", ["All"] + sorted(repo_df["Program"].astype(str).unique().tolist()), key="br_p")
+            if f_prog != "All":
+                repo_df = repo_df[repo_df["Program"].astype(str) == f_prog]
+        with f4:
+            f_sem = st.selectbox("Semester", ["All"] + sorted(repo_df["Semester"].astype(str).unique().tolist()), key="br_s")
+            if f_sem != "All":
+                repo_df = repo_df[repo_df["Semester"].astype(str) == f_sem]
+        with f5:
+            f_cat = st.selectbox("Category", ["All"] + sorted(repo_df["Category"].astype(str).unique().tolist()), key="br_c")
+            if f_cat != "All":
+                repo_df = repo_df[repo_df["Category"].astype(str) == f_cat]
+
+        st.metric("Available Documents on Drive", len(repo_df))
+        st.dataframe(
+            repo_df,
+            column_config={
+                "Google Drive Link": st.column_config.LinkColumn(
+                    "Google Drive Link", display_text="Open Document"
+                )
+            },
+            use_container_width=True,
+        )
