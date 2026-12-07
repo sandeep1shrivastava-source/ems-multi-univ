@@ -1,4 +1,4 @@
-﻿import io
+import io
 import json
 import os
 import re
@@ -49,6 +49,26 @@ def init_doc_repo_table(conn: sqlite3.Connection):
     conn.commit()
 
 
+def extract_google_id(url_or_id: str) -> str:
+    """Extracts a clean Google Drive Folder ID or Google Sheet ID from any URL or raw ID."""
+    txt = str(url_or_id or "").strip()
+    if not txt:
+        return ""
+    m_folder = re.search(r"/folders/([a-zA-Z0-9_-]+)", txt)
+    if m_folder:
+        return m_folder.group(1)
+    m_sheet = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", txt)
+    if m_sheet:
+        return m_sheet.group(1)
+    m_file = re.search(r"/file/d/([a-zA-Z0-9_-]+)", txt)
+    if m_file:
+        return m_file.group(1)
+    m_id = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", txt)
+    if m_id:
+        return m_id.group(1)
+    return txt
+
+
 def _get_oauth_config():
     try:
         if "gcp_user_oauth" in st.secrets:
@@ -59,14 +79,18 @@ def _get_oauth_config():
 
 
 def _get_google_clients():
+    """
+    Connects to Google Drive & Google Sheets using [gcp_user_oauth] from st.secrets
+    with single-use OAuth code protection (and Service Account fallback).
+    """
     root_folder_id = ""
     sheet_id = ""
     oauth_cfg = _get_oauth_config()
     sa_creds = None
 
     try:
-        root_folder_id = str(st.secrets.get("gdrive_root_folder_id", "") or "")
-        sheet_id = str(st.secrets.get("gsheet_index_id", "") or "")
+        root_folder_id = extract_google_id(st.secrets.get("gdrive_root_folder_id", ""))
+        sheet_id = extract_google_id(st.secrets.get("gsheet_index_id", ""))
         if "gcp_service_account" in st.secrets:
             sa_creds = ServiceCredentials.from_service_account_info(
                 dict(st.secrets["gcp_service_account"]), scopes=SCOPES
@@ -78,11 +102,12 @@ def _get_google_clients():
         try:
             with open("gdrive_config.json", "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-                root_folder_id = root_folder_id or cfg.get("gdrive_root_folder_id", "")
-                sheet_id = sheet_id or cfg.get("gsheet_index_id", "")
+                root_folder_id = extract_google_id(cfg.get("gdrive_root_folder_id", "")) or root_folder_id
+                sheet_id = extract_google_id(cfg.get("gsheet_index_id", "")) or sheet_id
         except Exception:
             pass
 
+    # 1. Active User OAuth token already stored in session
     if "google_oauth_token" in st.session_state:
         try:
             creds = UserCredentials.from_authorized_user_info(
@@ -97,6 +122,7 @@ def _get_google_clients():
         except Exception:
             st.session_state.pop("google_oauth_token", None)
 
+    # 2. Single-use OAuth callback (?code=...) from Google redirect_uri
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
         st.query_params.clear()
@@ -134,6 +160,7 @@ def _get_google_clients():
                     "Please click Connect Google Drive again."
                 )
 
+    # 3. Service Account fallback
     if sa_creds is None and os.path.exists("gdrive_credentials.json"):
         try:
             sa_creds = ServiceCredentials.from_service_account_file(
@@ -151,17 +178,6 @@ def _get_google_clients():
         )
 
     return None, None, root_folder_id, sheet_id
-
-
-def extract_drive_folder_id(url_or_id: str) -> str:
-    txt = url_or_id.strip()
-    m = re.search(r"/folders/([a-zA-Z0-9_-]+)", txt)
-    if m:
-        return m.group(1)
-    m_id = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", txt)
-    if m_id:
-        return m_id.group(1)
-    return txt
 
 
 def _classify_scanned_item(
@@ -265,6 +281,10 @@ def scan_google_drive_folder_recursive(
     default_sem: str,
     max_files: int = 500,
 ) -> pd.DataFrame:
+    """
+    Read-only recursive crawler for a Google Drive folder link.
+    Never modifies, cuts, or deletes source files.
+    """
     discovered = []
     queue = [(source_folder_id, "")]
 
@@ -357,10 +377,11 @@ def _get_or_create_folder(drive_service, folder_name: str, parent_id: str) -> st
 
 
 def _append_rows_to_master_sheet(gc, sheet_id: str, rows_to_add: list[list]):
-    if not gc or not sheet_id or not rows_to_add:
+    clean_sheet_id = extract_google_id(sheet_id)
+    if not gc or not clean_sheet_id or not rows_to_add:
         return
     try:
-        sh = gc.open_by_key(sheet_id)
+        sh = gc.open_by_key(clean_sheet_id)
         ws = sh.sheet1
         if not ws.row_values(1):
             ws.append_row([
@@ -377,7 +398,10 @@ def _append_rows_to_master_sheet(gc, sheet_id: str, rows_to_add: list[list]):
             ])
         ws.append_rows(rows_to_add, value_input_option="USER_ENTERED")
     except Exception as e:
-        st.warning(f"Saved in Drive/DB, but Google Sheet index update failed: {e}")
+        st.warning(
+            f"Saved in Database, but Google Sheet index (`{clean_sheet_id}`) could not be opened: {e}. "
+            "Check that `gsheet_index_id` is a valid Google Sheet ID accessible to your signed-in Google account."
+        )
 
 
 def segregate_scanned_drive_files(
@@ -387,10 +411,17 @@ def segregate_scanned_drive_files(
     root_folder_id: str,
     sheet_id: str,
     selected_df: pd.DataFrame,
-    copy_to_target_drive: bool = True,
-) -> int:
+    copy_to_target_drive: bool = False,
+) -> tuple[int, int]:
+    """
+    Non-destructive segregation: indexes existing Drive links directly (default)
+    or copies files into University/Batch/Program/Semester/Category on target Drive.
+    Skips files already indexed under the same University/Batch/Program/Semester/Category.
+    """
+    clean_root = extract_google_id(root_folder_id)
     sheet_batch_rows = []
     processed = 0
+    skipped_dups = 0
     progress = st.progress(0)
     total = len(selected_df)
 
@@ -406,11 +437,26 @@ def segregate_scanned_drive_files(
         final_link = str(row["Source Link"]).strip()
         final_file_id = src_file_id
 
+        # Check if this exact Drive file is already indexed in this slot
+        exists = conn.execute(
+            """
+            SELECT id FROM academic_documents
+            WHERE drive_file_id = ? AND university_name = ? AND batch = ?
+                  AND program = ? AND semester = ? AND doc_category = ?
+            """,
+            (src_file_id, univ, batch, prog, sem, cat),
+        ).fetchone()
+
+        if exists:
+            skipped_dups += 1
+            progress.progress((idx + 1) / total)
+            continue
+
         path_parts = [univ, batch, prog, sem, cat]
         folder_path_str = " / ".join(path_parts)
 
-        if copy_to_target_drive and root_folder_id:
-            curr_parent = root_folder_id
+        if copy_to_target_drive and clean_root:
+            curr_parent = clean_root
             for part in path_parts:
                 curr_parent = _get_or_create_folder(drive_service, part, curr_parent)
 
@@ -473,7 +519,7 @@ def segregate_scanned_drive_files(
 
     conn.commit()
     _append_rows_to_master_sheet(gc, sheet_id, sheet_batch_rows)
-    return processed
+    return processed, skipped_dups
 
 
 def upload_and_segregate_to_drive(
@@ -489,8 +535,9 @@ def upload_and_segregate_to_drive(
     subject_code: str,
     uploaded_file,
 ) -> dict:
+    clean_root = extract_google_id(root_folder_id)
     short_cat = category.split(" (")[0].strip()
-    curr_parent = root_folder_id
+    curr_parent = clean_root
     path_parts = [university, batch, program, semester, short_cat]
     for part in path_parts:
         curr_parent = _get_or_create_folder(drive_service, part.strip(), curr_parent)
@@ -544,9 +591,10 @@ def upload_and_segregate_to_drive(
 
 def _load_repository_dataframe(conn: sqlite3.Connection, gc, sheet_id: str) -> pd.DataFrame:
     repo_df = pd.DataFrame()
-    if gc and sheet_id:
+    clean_sheet_id = extract_google_id(sheet_id)
+    if gc and clean_sheet_id:
         try:
-            ws = gc.open_by_key(sheet_id).sheet1
+            ws = gc.open_by_key(clean_sheet_id).sheet1
             records = ws.get_all_records()
             if records:
                 repo_df = pd.DataFrame(records)
@@ -607,16 +655,16 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 "Google Drive OAuth (`[gcp_user_oauth]`) is not configured in Streamlit Secrets yet."
             )
 
-    with st.expander("Destination Folder & Master Google Sheet Settings", expanded=(not bool(root_folder_id))):
+    with st.expander("Destination Folder & Master Google Sheet Settings", expanded=False):
         c_id1, c_id2 = st.columns(2)
-        in_root = c_id1.text_input("Destination Google Drive Root Folder ID", value=root_folder_id)
-        in_sheet = c_id2.text_input("Master Index Google Sheet ID", value=sheet_id)
+        in_root = c_id1.text_input("Destination Google Drive Root Folder ID (Optional for Link Indexing)", value=root_folder_id)
+        in_sheet = c_id2.text_input("Master Index Google Sheet ID (Optional)", value=sheet_id)
         if st.button("Save Destination IDs"):
             with open("gdrive_config.json", "w", encoding="utf-8") as f:
                 json.dump(
                     {
-                        "gdrive_root_folder_id": in_root.strip(),
-                        "gsheet_index_id": in_sheet.strip(),
+                        "gdrive_root_folder_id": extract_google_id(in_root),
+                        "gsheet_index_id": extract_google_id(in_sheet),
                     },
                     f,
                 )
@@ -643,7 +691,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
     with scan_tab:
         st.write("### Paste Any Shared Google Drive Folder Link to Scan & Auto-Segregate")
         st.caption(
-            "Non-destructive mode: source files are never deleted or cut—only scanned, classified, and copied or indexed."
+            "Non-destructive mode: source files are never deleted or cut—only scanned, classified, and indexed or copied."
         )
 
         src_link_input = st.text_input(
@@ -667,7 +715,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
             elif not src_link_input.strip():
                 st.warning("Please paste a valid Google Drive folder link.")
             else:
-                folder_id = extract_drive_folder_id(src_link_input)
+                folder_id = extract_google_id(src_link_input)
                 with st.spinner("Scanning Google Drive folder & classifying documents..."):
                     try:
                         scanned_df = scan_google_drive_folder_recursive(
@@ -713,8 +761,8 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 action_mode = st.radio(
                     "Segregation Action:",
                     [
+                        "Index Existing Drive Links Only (Recommended — No Duplicate Files)",
                         "Copy into Structured Target Drive Folders (University/Batch/Program/Sem/Category) & Index",
-                        "Index Existing Drive Links Only (Do Not Duplicate Files)",
                     ],
                     horizontal=True,
                 )
@@ -726,20 +774,24 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                     else:
                         copy_flag = action_mode.startswith("Copy")
                         if copy_flag and not root_folder_id:
-                            st.error("Enter a Destination Google Drive Root Folder ID above before copying files.")
+                            st.error("Enter a Destination Google Drive Root Folder ID in settings above before copying files.")
                         else:
-                            count = segregate_scanned_drive_files(
-                                conn,
-                                drive_service,
-                                gc,
-                                root_folder_id,
-                                sheet_id,
-                                chosen_rows,
-                                copy_to_target_drive=copy_flag,
-                            )
-                            st.success(
-                                f"Auto-segregated **{count} documents**! View them in Tab 3 (Inventory Report) or Tab 4 (Dropdown Explorer)."
-                            )
+                            try:
+                                count, skipped = segregate_scanned_drive_files(
+                                    conn,
+                                    drive_service,
+                                    gc,
+                                    root_folder_id,
+                                    sheet_id,
+                                    chosen_rows,
+                                    copy_to_target_drive=copy_flag,
+                                )
+                                msg = f"Auto-segregated **{count} documents**! View them in Tab 3 (Inventory Report) or Tab 4 (Dropdown Explorer)."
+                                if skipped:
+                                    msg += f" ({skipped} already-indexed duplicate(s) skipped.)"
+                                st.success(msg)
+                            except Exception as e:
+                                st.error(f"Google Drive Error during segregation: {e}")
 
     with up_tab:
         st.write("### Manual Upload from Local Computer")
