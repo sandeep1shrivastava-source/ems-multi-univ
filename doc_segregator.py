@@ -87,44 +87,56 @@ def _get_google_clients():
         except Exception:
             pass
 
-    # 1. Active User OAuth token in session
+    # 1. Active User OAuth token already stored in session
     if "google_oauth_token" in st.session_state:
-        creds = UserCredentials.from_authorized_user_info(
-            st.session_state["google_oauth_token"], SCOPES
-        )
-        return (
-            build("drive", "v3", credentials=creds),
-            gspread.authorize(creds),
-            root_folder_id,
-            sheet_id,
-        )
+        try:
+            creds = UserCredentials.from_authorized_user_info(
+                st.session_state["google_oauth_token"], SCOPES
+            )
+            return (
+                build("drive", "v3", credentials=creds),
+                gspread.authorize(creds),
+                root_folder_id,
+                sheet_id,
+            )
+        except Exception:
+            st.session_state.pop("google_oauth_token", None)
 
-    # 2. OAuth callback (?code=...) from Google redirect_uri
+    # 2. Single-use OAuth callback (?code=...) from Google redirect_uri
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
-        client_config = {
-            "web": {
-                "client_id": oauth_cfg["client_id"],
-                "project_id": oauth_cfg.get("project_id", ""),
-                "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
-                "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
-                "client_secret": oauth_cfg["client_secret"],
-                "redirect_uris": [oauth_cfg["redirect_uri"]],
-            }
-        }
-        flow = Flow.from_client_config(
-            client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"]
-        )
-        flow.fetch_token(code=auth_code)
-        creds = flow.credentials
-        st.session_state["google_oauth_token"] = json.loads(creds.to_json())
+        # Clear query params immediately so a rerun never reuses the same single-use code
         st.query_params.clear()
-        return (
-            build("drive", "v3", credentials=creds),
-            gspread.authorize(creds),
-            root_folder_id,
-            sheet_id,
-        )
+        if st.session_state.get("last_used_oauth_code") != auth_code:
+            st.session_state["last_used_oauth_code"] = auth_code
+            try:
+                client_config = {
+                    "web": {
+                        "client_id": oauth_cfg["client_id"],
+                        "project_id": oauth_cfg.get("project_id", ""),
+                        "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+                        "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+                        "client_secret": oauth_cfg["client_secret"],
+                        "redirect_uris": [oauth_cfg["redirect_uri"]],
+                    }
+                }
+                flow = Flow.from_client_config(
+                    client_config,
+                    scopes=SCOPES,
+                    redirect_uri=oauth_cfg["redirect_uri"],
+                    autogenerate_code_verifier=False,
+                )
+                flow.fetch_token(code=auth_code)
+                creds = flow.credentials
+                st.session_state["google_oauth_token"] = json.loads(creds.to_json())
+                return (
+                    build("drive", "v3", credentials=creds),
+                    gspread.authorize(creds),
+                    root_folder_id,
+                    sheet_id,
+                )
+            except Exception as e:
+                st.warning(f"Google sign-in session expired or code was already used ({e}). Please click Connect Google Drive again.")
 
     # 3. Service Account fallback
     if sa_creds is None and os.path.exists("gdrive_credentials.json"):
@@ -144,7 +156,6 @@ def _get_google_clients():
         )
 
     return None, None, root_folder_id, sheet_id
-
 
 def extract_drive_folder_id(url_or_id: str) -> str:
     txt = url_or_id.strip()
@@ -588,8 +599,11 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                     "redirect_uris": [oauth_cfg["redirect_uri"]],
                 }
             }
-            flow = Flow.from_client_config(
-                client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"]
+           flow = Flow.from_client_config(
+                client_config,
+                scopes=SCOPES,
+                redirect_uri=oauth_cfg["redirect_uri"],
+                autogenerate_code_verifier=False,
             )
             auth_url, _ = flow.authorization_url(
                 prompt="consent", access_type="offline", include_granted_scopes="true"
