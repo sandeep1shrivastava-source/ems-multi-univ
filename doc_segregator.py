@@ -7,11 +7,11 @@ from datetime import datetime
 import gspread
 import pandas as pd
 import streamlit as st
-from google.oauth2.service_account import Credentials
+from google.oauth2.credentials import Credentials as UserCredentials
+from google.oauth2.service_account import Credentials as ServiceCredentials
+from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
-from google.oauth2.credentials import Credentials as UserCredentials
-from google_auth_oauthlib.flow import Flow
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive",
@@ -49,16 +49,32 @@ def init_doc_repo_table(conn: sqlite3.Connection):
     conn.commit()
 
 
+def _get_oauth_config():
+    try:
+        if "gcp_user_oauth" in st.secrets:
+            return dict(st.secrets["gcp_user_oauth"])
+    except Exception:
+        pass
+    return None
+
+
 def _get_google_clients():
+    """
+    Connects to Google Drive & Google Sheets using [gcp_user_oauth] from st.secrets
+    (with Service Account fallback if configured).
+    """
     root_folder_id = ""
     sheet_id = ""
-    oauth_cfg = None
+    oauth_cfg = _get_oauth_config()
+    sa_creds = None
 
     try:
         root_folder_id = str(st.secrets.get("gdrive_root_folder_id", "") or "")
         sheet_id = str(st.secrets.get("gsheet_index_id", "") or "")
-        if "gcp_user_oauth" in st.secrets:
-            oauth_cfg = dict(st.secrets["gcp_user_oauth"])
+        if "gcp_service_account" in st.secrets:
+            sa_creds = ServiceCredentials.from_service_account_info(
+                dict(st.secrets["gcp_service_account"]), scopes=SCOPES
+            )
     except Exception:
         pass
 
@@ -71,10 +87,19 @@ def _get_google_clients():
         except Exception:
             pass
 
+    # 1. Active User OAuth token in session
     if "google_oauth_token" in st.session_state:
-        creds = UserCredentials.from_authorized_user_info(st.session_state["google_oauth_token"], SCOPES)
-        return build("drive", "v3", credentials=creds), gspread.authorize(creds), root_folder_id, sheet_id
+        creds = UserCredentials.from_authorized_user_info(
+            st.session_state["google_oauth_token"], SCOPES
+        )
+        return (
+            build("drive", "v3", credentials=creds),
+            gspread.authorize(creds),
+            root_folder_id,
+            sheet_id,
+        )
 
+    # 2. OAuth callback (?code=...) from Google redirect_uri
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
         client_config = {
@@ -87,18 +112,41 @@ def _get_google_clients():
                 "redirect_uris": [oauth_cfg["redirect_uri"]],
             }
         }
-        flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"])
+        flow = Flow.from_client_config(
+            client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"]
+        )
         flow.fetch_token(code=auth_code)
         creds = flow.credentials
         st.session_state["google_oauth_token"] = json.loads(creds.to_json())
         st.query_params.clear()
-        return build("drive", "v3", credentials=creds), gspread.authorize(creds), root_folder_id, sheet_id
+        return (
+            build("drive", "v3", credentials=creds),
+            gspread.authorize(creds),
+            root_folder_id,
+            sheet_id,
+        )
+
+    # 3. Service Account fallback
+    if sa_creds is None and os.path.exists("gdrive_credentials.json"):
+        try:
+            sa_creds = ServiceCredentials.from_service_account_file(
+                "gdrive_credentials.json", scopes=SCOPES
+            )
+        except Exception:
+            sa_creds = None
+
+    if sa_creds is not None:
+        return (
+            build("drive", "v3", credentials=sa_creds),
+            gspread.authorize(sa_creds),
+            root_folder_id,
+            sheet_id,
+        )
 
     return None, None, root_folder_id, sheet_id
 
 
 def extract_drive_folder_id(url_or_id: str) -> str:
-    """Extracts the Folder ID from any Google Drive folder URL or raw ID string."""
     txt = url_or_id.strip()
     m = re.search(r"/folders/([a-zA-Z0-9_-]+)", txt)
     if m:
@@ -118,13 +166,8 @@ def _classify_scanned_item(
     default_prog: str,
     default_sem: str,
 ) -> dict:
-    """
-    Infers University, Batch, Program, Semester, Subject Code, and Category
-    from the file's Drive subfolder path and filename.
-    """
     combined = f"{rel_path} {file_name}".lower()
 
-    # 1. Category Detection
     if any(k in combined for k in ["mcq", "question bank", "qb", "question_bank", "objective"]):
         cat = "MCQ"
     elif any(k in combined for k in ["slm", "self learning", "study material", "handout", "module", "notes", "unit"]):
@@ -140,20 +183,21 @@ def _classify_scanned_item(
     else:
         cat = "Other Academic Documents"
 
-    # 2. University Detection
     det_univ = default_univ
     for u in known_univs:
         if u.lower() in combined:
             det_univ = u
             break
 
-    # 3. Batch Detection (e.g., 2025-26, 2025-2026, Jan-25, July-2025)
     det_batch = default_batch
-    m_batch = re.search(r"\b(20\d{2}[-_](?:20)?\d{2}|(?:jan|jul|july|aug|sep)[-_ ]?\d{2,4})\b", combined, re.I)
+    m_batch = re.search(
+        r"\b(20\d{2}[-_](?:20)?\d{2}|(?:jan|jul|july|aug|sep)[-_ ]?\d{2,4})\b",
+        combined,
+        re.I,
+    )
     if m_batch:
         det_batch = m_batch.group(1).upper()
 
-    # 4. Program Detection
     det_prog = default_prog
     prog_patterns = [
         (r"\bmca\b", "MCA"),
@@ -174,16 +218,23 @@ def _classify_scanned_item(
             det_prog = label
             break
 
-    # 5. Semester Detection
     det_sem = default_sem
     m_sem = re.search(r"\bsem(?:ester)?[-_ ]*([1-8]|i{1,3}|iv|v|vi{1,3})\b", combined, re.I)
     if m_sem:
         raw_s = m_sem.group(1).upper()
-        roman_map = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6", "VII": "7", "VIII": "8"}
+        roman_map = {
+            "I": "1",
+            "II": "2",
+            "III": "3",
+            "IV": "4",
+            "V": "5",
+            "VI": "6",
+            "VII": "7",
+            "VIII": "8",
+        }
         num_s = roman_map.get(raw_s, raw_s)
         det_sem = f"Semester {num_s}"
 
-    # 6. Subject Code Detection (e.g., CS-101, MCA102)
     m_code = re.search(r"\b([A-Z]{2,5}[-_]?\d{3,4})\b", f"{rel_path} {file_name}", re.I)
     det_code = m_code.group(1).upper() if m_code else ""
 
@@ -208,8 +259,8 @@ def scan_google_drive_folder_recursive(
     max_files: int = 500,
 ) -> pd.DataFrame:
     """
-    Recursively crawls a Google Drive folder link and returns a classified DataFrame
-    of all discovered documents ready for review and auto-segregation.
+    Read-only recursive crawler for a Google Drive folder link.
+    Never modifies, cuts, or deletes source files.
     """
     discovered = []
     queue = [(source_folder_id, "")]
@@ -277,7 +328,12 @@ def _get_or_create_folder(drive_service, folder_name: str, parent_id: str) -> st
     )
     results = (
         drive_service.files()
-        .list(q=query, fields="files(id, name)", supportsAllDrives=True, includeItemsFromAllDrives=True)
+        .list(
+            q=query,
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
         .execute()
     )
     files = results.get("files", [])
@@ -331,8 +387,8 @@ def segregate_scanned_drive_files(
     copy_to_target_drive: bool = True,
 ) -> int:
     """
-    Either server-side copies each scanned file into University/Batch/Program/Semester/Category
-    on target Google Drive OR indexes its existing Drive URL directly.
+    Non-destructive segregation: copies files into University/Batch/Program/Semester/Category
+    on target Drive or indexes existing links directly. Never cuts or deletes source files.
     """
     sheet_batch_rows = []
     processed = 0
@@ -387,7 +443,18 @@ def segregate_scanned_drive_files(
                 doc_category, file_name, drive_file_id, drive_view_link, drive_folder_path
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (univ, batch, prog, sem, scode, cat, fname, final_file_id, final_link, folder_path_str),
+            (
+                univ,
+                batch,
+                prog,
+                sem,
+                scode,
+                cat,
+                fname,
+                final_file_id,
+                final_link,
+                folder_path_str,
+            ),
         )
 
         sheet_batch_rows.append([
@@ -437,7 +504,12 @@ def upload_and_segregate_to_drive(
     )
     created_file = (
         drive_service.files()
-        .create(body=file_metadata, media_body=media, fields="id, webViewLink", supportsAllDrives=True)
+        .create(
+            body=file_metadata,
+            media_body=media,
+            fields="id, webViewLink",
+            supportsAllDrives=True,
+        )
         .execute()
     )
     file_id = created_file.get("id")
@@ -503,14 +575,8 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
 
     drive_service, gc, root_folder_id, sheet_id = _get_google_clients()
 
-if not drive_service:
-        oauth_cfg = None
-        try:
-            if "gcp_user_oauth" in st.secrets:
-                oauth_cfg = dict(st.secrets["gcp_user_oauth"])
-        except Exception:
-            pass
-
+    if not drive_service:
+        oauth_cfg = _get_oauth_config()
         if oauth_cfg:
             client_config = {
                 "web": {
@@ -522,18 +588,48 @@ if not drive_service:
                     "redirect_uris": [oauth_cfg["redirect_uri"]],
                 }
             }
-            flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"])
-            auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline", include_granted_scopes="true")
-            st.warning("Google Drive is not signed in for this session yet.")
-            st.link_button("Connect Google Drive & Sheets (Sign in with Google)", auth_url, type="primary")
+            flow = Flow.from_client_config(
+                client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"]
+            )
+            auth_url, _ = flow.authorization_url(
+                prompt="consent", access_type="offline", include_granted_scopes="true"
+            )
+            st.warning("Click below to authorize Google Drive & Sheets access for this session.")
+            st.link_button(
+                "Connect Google Drive & Sheets (Sign in with Google)",
+                auth_url,
+                type="primary",
+            )
         else:
-            st.error("`[gcp_user_oauth]` was not found in Streamlit Secrets.")
+            st.info(
+                "Google Drive OAuth (`[gcp_user_oauth]`) is not configured in Streamlit Secrets yet."
+            )
+
+    with st.expander("Destination Folder & Master Google Sheet Settings", expanded=(not bool(root_folder_id))):
+        c_id1, c_id2 = st.columns(2)
+        in_root = c_id1.text_input("Destination Google Drive Root Folder ID", value=root_folder_id)
+        in_sheet = c_id2.text_input("Master Index Google Sheet ID", value=sheet_id)
+        if st.button("Save Destination IDs"):
+            with open("gdrive_config.json", "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gdrive_root_folder_id": in_root.strip(),
+                        "gsheet_index_id": in_sheet.strip(),
+                    },
+                    f,
+                )
+            st.success("Saved Destination Folder & Sheet IDs!")
+            st.rerun()
 
     schemes_df = pd.read_sql_query(
         "SELECT DISTINCT university_name, batch, program, semester FROM schemes ORDER BY university_name",
         conn,
     )
-    univ_opts = schemes_df["university_name"].unique().tolist() if not schemes_df.empty else ["Andhra University"]
+    univ_opts = (
+        schemes_df["university_name"].unique().tolist()
+        if not schemes_df.empty
+        else ["Andhra University"]
+    )
 
     scan_tab, up_tab, report_tab, browse_tab = st.tabs([
         "1. Auto-Scan Google Drive Link & Segregate",
@@ -543,13 +639,12 @@ if not drive_service:
     ])
 
     # --------------------------------------------------------------------------
-    # TAB 1: PASTE GOOGLE DRIVE LINK -> AUTO-SCAN -> AUTO-SEGREGATE
+    # TAB 1: PASTE GOOGLE DRIVE LINK -> AUTO-SCAN -> NON-DESTRUCTIVE SEGREGATE
     # --------------------------------------------------------------------------
     with scan_tab:
         st.write("### Paste Any Shared Google Drive Folder Link to Scan & Auto-Segregate")
         st.caption(
-            "The scanner crawls all subfolders inside your shared Drive link, auto-detects University, Batch, Program, "
-            "Semester, and Category (SLM, MCQ, FAQ, Syllabus, PYQ), and copies/organizes them into your structured Drive."
+            "Non-destructive mode: source files are never deleted or cut—only scanned, classified, and copied or indexed."
         )
 
         src_link_input = st.text_input(
@@ -558,7 +653,7 @@ if not drive_service:
         )
 
         d1, d2, d3, d4 = st.columns(4)
-        def_univ = d1.selectbox("Fallback University (if not in filename)", univ_opts, key="scan_def_u")
+        def_univ = d1.selectbox("Fallback University", univ_opts, key="scan_def_u")
         def_batch = d2.text_input("Fallback Batch", value="2025-2026", key="scan_def_b")
         def_prog = d3.text_input("Fallback Program", value="MCA", key="scan_def_p")
         def_sem = d4.selectbox(
@@ -569,7 +664,7 @@ if not drive_service:
 
         if st.button("Scan Google Drive Folder Link", type="primary"):
             if not drive_service:
-                st.error("Google Drive API credentials are not configured yet.")
+                st.error("Please click 'Connect Google Drive & Sheets (Sign in with Google)' at the top first.")
             elif not src_link_input.strip():
                 st.warning("Please paste a valid Google Drive folder link.")
             else:
@@ -587,24 +682,29 @@ if not drive_service:
                         )
                         st.session_state["scanned_drive_df"] = scanned_df
                     except Exception as e:
-                        st.error(
-                            f"Unable to read folder `{folder_id}`. Ensure the folder is shared with your Service Account "
-                            f"or set to 'Anyone with the link can view'. Details: {e}"
-                        )
+                        st.error(f"Unable to read folder `{folder_id}`. Details: {e}")
 
         if "scanned_drive_df" in st.session_state:
             s_df = st.session_state["scanned_drive_df"]
             if s_df.empty:
                 st.warning("No files were found inside that Google Drive folder link.")
             else:
-                st.success(f"Discovered **{len(s_df)} documents**! Review or edit auto-detected tags below before segregating:")
+                st.success(f"Discovered **{len(s_df)} documents**! Review or edit tags below:")
                 edited_scan_df = st.data_editor(
                     s_df,
                     column_config={
                         "Include": st.column_config.CheckboxColumn("Select", default=True),
                         "Category": st.column_config.SelectboxColumn(
                             "Category",
-                            options=["SLM", "MCQ", "FAQ", "Syllabus & Scheme", "Previous Year Papers (PYQ)", "Assignments & Lab Manuals", "Other Academic Documents"],
+                            options=[
+                                "SLM",
+                                "MCQ",
+                                "FAQ",
+                                "Syllabus & Scheme",
+                                "Previous Year Papers (PYQ)",
+                                "Assignments & Lab Manuals",
+                                "Other Academic Documents",
+                            ],
                         ),
                         "Source Link": st.column_config.LinkColumn("Preview", display_text="Open"),
                     },
@@ -626,21 +726,24 @@ if not drive_service:
                         st.warning("Select at least one document row.")
                     else:
                         copy_flag = action_mode.startswith("Copy")
-                        count = segregate_scanned_drive_files(
-                            conn,
-                            drive_service,
-                            gc,
-                            root_folder_id,
-                            sheet_id,
-                            chosen_rows,
-                            copy_to_target_drive=copy_flag,
-                        )
-                        st.success(
-                            f"Auto-segregated **{count} documents**! They are now live in Tab 3 (Inventory Report) and Tab 4 (Dropdown Explorer)."
-                        )
+                        if copy_flag and not root_folder_id:
+                            st.error("Enter a Destination Google Drive Root Folder ID above before copying files.")
+                        else:
+                            count = segregate_scanned_drive_files(
+                                conn,
+                                drive_service,
+                                gc,
+                                root_folder_id,
+                                sheet_id,
+                                chosen_rows,
+                                copy_to_target_drive=copy_flag,
+                            )
+                            st.success(
+                                f"Auto-segregated **{count} documents**! View them in Tab 3 (Inventory Report) or Tab 4 (Dropdown Explorer)."
+                            )
 
     # --------------------------------------------------------------------------
-    # TAB 2: MANUAL UPLOAD FROM COMPUTER
+    # TAB 2: MANUAL UPLOAD FROM LOCAL COMPUTER
     # --------------------------------------------------------------------------
     with up_tab:
         st.write("### Manual Upload from Local Computer")
@@ -673,7 +776,7 @@ if not drive_service:
 
         if files_to_segregate and st.button("Upload & Segregate Files", type="primary"):
             if not drive_service or not root_folder_id:
-                st.error("Please configure Google Drive credentials and Destination Root Folder ID first.")
+                st.error("Please connect Google Drive and enter a Destination Root Folder ID first.")
             else:
                 for f_obj in files_to_segregate:
                     res = upload_and_segregate_to_drive(
@@ -743,7 +846,9 @@ if not drive_service:
                 )
                 .reset_index()
             )
-            cat_cols = [c for c in matrix_df.columns if c not in ["University", "Batch", "Program", "Semester"]]
+            cat_cols = [
+                c for c in matrix_df.columns if c not in ["University", "Batch", "Program", "Semester"]
+            ]
             matrix_df["Total Documents"] = matrix_df[cat_cols].sum(axis=1)
             st.dataframe(matrix_df, use_container_width=True)
 
@@ -771,23 +876,43 @@ if not drive_service:
 
         f1, f2, f3, f4, f5 = st.columns(5)
         with f1:
-            f_univ = st.selectbox("University", ["All"] + sorted(repo_df["University"].astype(str).unique().tolist()), key="br_u")
+            f_univ = st.selectbox(
+                "University",
+                ["All"] + sorted(repo_df["University"].astype(str).unique().tolist()),
+                key="br_u",
+            )
             if f_univ != "All":
                 repo_df = repo_df[repo_df["University"].astype(str) == f_univ]
         with f2:
-            f_batch = st.selectbox("Batch", ["All"] + sorted(repo_df["Batch"].astype(str).unique().tolist()), key="br_b")
+            f_batch = st.selectbox(
+                "Batch",
+                ["All"] + sorted(repo_df["Batch"].astype(str).unique().tolist()),
+                key="br_b",
+            )
             if f_batch != "All":
                 repo_df = repo_df[repo_df["Batch"].astype(str) == f_batch]
         with f3:
-            f_prog = st.selectbox("Program", ["All"] + sorted(repo_df["Program"].astype(str).unique().tolist()), key="br_p")
+            f_prog = st.selectbox(
+                "Program",
+                ["All"] + sorted(repo_df["Program"].astype(str).unique().tolist()),
+                key="br_p",
+            )
             if f_prog != "All":
                 repo_df = repo_df[repo_df["Program"].astype(str) == f_prog]
         with f4:
-            f_sem = st.selectbox("Semester", ["All"] + sorted(repo_df["Semester"].astype(str).unique().tolist()), key="br_s")
+            f_sem = st.selectbox(
+                "Semester",
+                ["All"] + sorted(repo_df["Semester"].astype(str).unique().tolist()),
+                key="br_s",
+            )
             if f_sem != "All":
                 repo_df = repo_df[repo_df["Semester"].astype(str) == f_sem]
         with f5:
-            f_cat = st.selectbox("Category", ["All"] + sorted(repo_df["Category"].astype(str).unique().tolist()), key="br_c")
+            f_cat = st.selectbox(
+                "Category",
+                ["All"] + sorted(repo_df["Category"].astype(str).unique().tolist()),
+                key="br_c",
+            )
             if f_cat != "All":
                 repo_df = repo_df[repo_df["Category"].astype(str) == f_cat]
 
