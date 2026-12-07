@@ -10,6 +10,8 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
+from google.oauth2.credentials import Credentials as UserCredentials
+from google_auth_oauthlib.flow import Flow
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive",
@@ -48,25 +50,17 @@ def init_doc_repo_table(conn: sqlite3.Connection):
 
 
 def _get_google_clients():
-    creds = None
     root_folder_id = ""
     sheet_id = ""
+    oauth_cfg = None
 
     try:
-        if "gcp_service_account" in st.secrets:
-            creds = Credentials.from_service_account_info(
-                dict(st.secrets["gcp_service_account"]), scopes=SCOPES
-            )
-            root_folder_id = st.secrets.get("gdrive_root_folder_id", "")
-            sheet_id = st.secrets.get("gsheet_index_id", "")
+        root_folder_id = str(st.secrets.get("gdrive_root_folder_id", "") or "")
+        sheet_id = str(st.secrets.get("gsheet_index_id", "") or "")
+        if "gcp_user_oauth" in st.secrets:
+            oauth_cfg = dict(st.secrets["gcp_user_oauth"])
     except Exception:
         pass
-
-    if creds is None and os.path.exists("gdrive_credentials.json"):
-        try:
-            creds = Credentials.from_service_account_file("gdrive_credentials.json", scopes=SCOPES)
-        except Exception:
-            creds = None
 
     if os.path.exists("gdrive_config.json"):
         try:
@@ -77,19 +71,30 @@ def _get_google_clients():
         except Exception:
             pass
 
-    if not creds:
-        return None, None, root_folder_id, sheet_id
+    if "google_oauth_token" in st.session_state:
+        creds = UserCredentials.from_authorized_user_info(st.session_state["google_oauth_token"], SCOPES)
+        return build("drive", "v3", credentials=creds), gspread.authorize(creds), root_folder_id, sheet_id
 
-    drive_service = build("drive", "v3", credentials=creds)
-    gc = gspread.authorize(creds)
-    return drive_service, gc, root_folder_id, sheet_id
+    auth_code = st.query_params.get("code")
+    if auth_code and oauth_cfg:
+        client_config = {
+            "web": {
+                "client_id": oauth_cfg["client_id"],
+                "project_id": oauth_cfg.get("project_id", ""),
+                "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+                "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+                "client_secret": oauth_cfg["client_secret"],
+                "redirect_uris": [oauth_cfg["redirect_uri"]],
+            }
+        }
+        flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"])
+        flow.fetch_token(code=auth_code)
+        creds = flow.credentials
+        st.session_state["google_oauth_token"] = json.loads(creds.to_json())
+        st.query_params.clear()
+        return build("drive", "v3", credentials=creds), gspread.authorize(creds), root_folder_id, sheet_id
 
-    if not creds:
-        return None, None, "", ""
-
-    drive_service = build("drive", "v3", credentials=creds)
-    gc = gspread.authorize(creds)
-    return drive_service, gc, root_folder_id, sheet_id
+    return None, None, root_folder_id, sheet_id
 
 
 def extract_drive_folder_id(url_or_id: str) -> str:
@@ -498,23 +503,31 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
 
     drive_service, gc, root_folder_id, sheet_id = _get_google_clients()
 
-    if not drive_service:
-        with st.expander("Configure Google Drive Credentials & Target IDs", expanded=True):
-            st.info(
-                "Place your Service Account JSON as `gdrive_credentials.json` in `C:\\Projects\\ems-multi-univ` "
-                "(or add `[gcp_service_account]` in Streamlit Cloud Secrets), then enter your Destination Folder & Sheet IDs."
-            )
-            c_id1, c_id2 = st.columns(2)
-            in_root = c_id1.text_input("Destination Google Drive Root Folder ID", value=root_folder_id)
-            in_sheet = c_id2.text_input("Master Index Google Sheet ID", value=sheet_id)
-            if st.button("Save Google Drive Configuration"):
-                with open("gdrive_config.json", "w", encoding="utf-8") as f:
-                    json.dump(
-                        {"gdrive_root_folder_id": in_root.strip(), "gsheet_index_id": in_sheet.strip()},
-                        f,
-                    )
-                st.success("Saved Drive configuration! Refreshing...")
-                st.rerun()
+if not drive_service:
+        oauth_cfg = None
+        try:
+            if "gcp_user_oauth" in st.secrets:
+                oauth_cfg = dict(st.secrets["gcp_user_oauth"])
+        except Exception:
+            pass
+
+        if oauth_cfg:
+            client_config = {
+                "web": {
+                    "client_id": oauth_cfg["client_id"],
+                    "project_id": oauth_cfg.get("project_id", ""),
+                    "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+                    "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+                    "client_secret": oauth_cfg["client_secret"],
+                    "redirect_uris": [oauth_cfg["redirect_uri"]],
+                }
+            }
+            flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=oauth_cfg["redirect_uri"])
+            auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline", include_granted_scopes="true")
+            st.warning("Google Drive is not signed in for this session yet.")
+            st.link_button("Connect Google Drive & Sheets (Sign in with Google)", auth_url, type="primary")
+        else:
+            st.error("`[gcp_user_oauth]` was not found in Streamlit Secrets.")
 
     schemes_df = pd.read_sql_query(
         "SELECT DISTINCT university_name, batch, program, semester FROM schemes ORDER BY university_name",
