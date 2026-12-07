@@ -1,4 +1,4 @@
-import io
+﻿import io
 import json
 import os
 import re
@@ -59,10 +59,6 @@ def _get_oauth_config():
 
 
 def _get_google_clients():
-    """
-    Connects to Google Drive & Google Sheets using [gcp_user_oauth] from st.secrets
-    (with Service Account fallback if configured).
-    """
     root_folder_id = ""
     sheet_id = ""
     oauth_cfg = _get_oauth_config()
@@ -87,7 +83,6 @@ def _get_google_clients():
         except Exception:
             pass
 
-    # 1. Active User OAuth token already stored in session
     if "google_oauth_token" in st.session_state:
         try:
             creds = UserCredentials.from_authorized_user_info(
@@ -102,10 +97,8 @@ def _get_google_clients():
         except Exception:
             st.session_state.pop("google_oauth_token", None)
 
-    # 2. Single-use OAuth callback (?code=...) from Google redirect_uri
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
-        # Clear query params immediately so a rerun never reuses the same single-use code
         st.query_params.clear()
         if st.session_state.get("last_used_oauth_code") != auth_code:
             st.session_state["last_used_oauth_code"] = auth_code
@@ -136,9 +129,11 @@ def _get_google_clients():
                     sheet_id,
                 )
             except Exception as e:
-                st.warning(f"Google sign-in session expired or code was already used ({e}). Please click Connect Google Drive again.")
+                st.warning(
+                    f"Google sign-in session expired or code was already used ({e}). "
+                    "Please click Connect Google Drive again."
+                )
 
-    # 3. Service Account fallback
     if sa_creds is None and os.path.exists("gdrive_credentials.json"):
         try:
             sa_creds = ServiceCredentials.from_service_account_file(
@@ -156,6 +151,7 @@ def _get_google_clients():
         )
 
     return None, None, root_folder_id, sheet_id
+
 
 def extract_drive_folder_id(url_or_id: str) -> str:
     txt = url_or_id.strip()
@@ -269,10 +265,6 @@ def scan_google_drive_folder_recursive(
     default_sem: str,
     max_files: int = 500,
 ) -> pd.DataFrame:
-    """
-    Read-only recursive crawler for a Google Drive folder link.
-    Never modifies, cuts, or deletes source files.
-    """
     discovered = []
     queue = [(source_folder_id, "")]
 
@@ -397,10 +389,6 @@ def segregate_scanned_drive_files(
     selected_df: pd.DataFrame,
     copy_to_target_drive: bool = True,
 ) -> int:
-    """
-    Non-destructive segregation: copies files into University/Batch/Program/Semester/Category
-    on target Drive or indexes existing links directly. Never cuts or deletes source files.
-    """
     sheet_batch_rows = []
     processed = 0
     progress = st.progress(0)
@@ -599,7 +587,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                     "redirect_uris": [oauth_cfg["redirect_uri"]],
                 }
             }
-           flow = Flow.from_client_config(
+            flow = Flow.from_client_config(
                 client_config,
                 scopes=SCOPES,
                 redirect_uri=oauth_cfg["redirect_uri"],
@@ -652,9 +640,6 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
         "4. Dropdown Document Explorer",
     ])
 
-    # --------------------------------------------------------------------------
-    # TAB 1: PASTE GOOGLE DRIVE LINK -> AUTO-SCAN -> NON-DESTRUCTIVE SEGREGATE
-    # --------------------------------------------------------------------------
     with scan_tab:
         st.write("### Paste Any Shared Google Drive Folder Link to Scan & Auto-Segregate")
         st.caption(
@@ -756,9 +741,6 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                                 f"Auto-segregated **{count} documents**! View them in Tab 3 (Inventory Report) or Tab 4 (Dropdown Explorer)."
                             )
 
-    # --------------------------------------------------------------------------
-    # TAB 2: MANUAL UPLOAD FROM LOCAL COMPUTER
-    # --------------------------------------------------------------------------
     with up_tab:
         st.write("### Manual Upload from Local Computer")
         h1, h2, h3, h4 = st.columns(4)
@@ -829,9 +811,6 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 conn.commit()
                 st.success(f"Uploaded and segregated {len(files_to_segregate)} file(s)!")
 
-    # --------------------------------------------------------------------------
-    # TAB 3: INVENTORY & AVAILABILITY REPORT (SLM / QB / FAQ COUNTS)
-    # --------------------------------------------------------------------------
     with report_tab:
         st.write("### Academic Document & Question Bank Availability Report")
         full_repo_df = _load_repository_dataframe(conn, gc, sheet_id)
@@ -877,9 +856,6 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-    # --------------------------------------------------------------------------
-    # TAB 4: DROPDOWN VISIBILITY & ACCESSIBILITY EXPLORER
-    # --------------------------------------------------------------------------
     with browse_tab:
         st.write("### Fetch Segregated Documents via Dropdowns")
         repo_df = _load_repository_dataframe(conn, gc, sheet_id)
