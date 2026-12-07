@@ -11,6 +11,7 @@ from google.oauth2.credentials import Credentials as UserCredentials
 from google.oauth2.service_account import Credentials as ServiceCredentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 SCOPES = [
@@ -297,7 +298,7 @@ def scan_google_drive_folder_recursive(
                 drive_service.files()
                 .list(
                     q=f"'{curr_id}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name, mimeType, webViewLink, size)",
+                    fields="nextPageToken, files(id, name, mimeType, webViewLink, size, capabilities/canCopy)",
                     pageSize=100,
                     pageToken=page_token,
                     supportsAllDrives=True,
@@ -320,6 +321,7 @@ def scan_google_drive_folder_recursive(
                         default_prog,
                         default_sem,
                     )
+                    can_copy = item.get("capabilities", {}).get("canCopy", True)
                     discovered.append({
                         "Include": True,
                         "File Name": item["name"],
@@ -330,6 +332,7 @@ def scan_google_drive_folder_recursive(
                         "Semester": meta["Semester"],
                         "Subject Code": meta["Subject Code"],
                         "Category": meta["Category"],
+                        "Copy Allowed": "Yes" if can_copy else "Link-Only (Locked)",
                         "Source File ID": item["id"],
                         "Source Link": item.get("webViewLink", ""),
                     })
@@ -412,16 +415,18 @@ def segregate_scanned_drive_files(
     sheet_id: str,
     selected_df: pd.DataFrame,
     copy_to_target_drive: bool = False,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """
-    Non-destructive segregation: indexes existing Drive links directly (default)
+    Non-destructive segregation: indexes existing Drive links directly
     or copies files into University/Batch/Program/Semester/Category on target Drive.
-    Skips files already indexed under the same University/Batch/Program/Semester/Category.
+    Automatically falls back to link-indexing whenever a file has cannotCopyFile.
+    Returns (processed_count, skipped_duplicates, fallback_link_only_count).
     """
     clean_root = extract_google_id(root_folder_id)
     sheet_batch_rows = []
     processed = 0
     skipped_dups = 0
+    fallback_link_only = 0
     progress = st.progress(0)
     total = len(selected_df)
 
@@ -437,7 +442,6 @@ def segregate_scanned_drive_files(
         final_link = str(row["Source Link"]).strip()
         final_file_id = src_file_id
 
-        # Check if this exact Drive file is already indexed in this slot
         exists = conn.execute(
             """
             SELECT id FROM academic_documents
@@ -460,26 +464,35 @@ def segregate_scanned_drive_files(
             for part in path_parts:
                 curr_parent = _get_or_create_folder(drive_service, part, curr_parent)
 
-            copied = (
-                drive_service.files()
-                .copy(
-                    fileId=src_file_id,
-                    body={"name": fname, "parents": [curr_parent]},
-                    fields="id, webViewLink",
-                    supportsAllDrives=True,
-                )
-                .execute()
-            )
-            final_file_id = copied.get("id", src_file_id)
-            final_link = copied.get("webViewLink", final_link)
-
             try:
-                drive_service.permissions().create(
-                    fileId=final_file_id,
-                    body={"type": "anyone", "role": "reader"},
-                ).execute()
-            except Exception:
-                pass
+                copied = (
+                    drive_service.files()
+                    .copy(
+                        fileId=src_file_id,
+                        body={"name": fname, "parents": [curr_parent]},
+                        fields="id, webViewLink",
+                        supportsAllDrives=True,
+                    )
+                    .execute()
+                )
+                final_file_id = copied.get("id", src_file_id)
+                final_link = copied.get("webViewLink", final_link)
+
+                try:
+                    drive_service.permissions().create(
+                        fileId=final_file_id,
+                        body={"type": "anyone", "role": "reader"},
+                    ).execute()
+                except Exception:
+                    pass
+            except HttpError as copy_err:
+                err_str = str(copy_err)
+                if copy_err.resp.status == 403 or "cannotCopyFile" in err_str:
+                    # Source owner disabled copying/downloading -> gracefully index original link
+                    fallback_link_only += 1
+                    folder_path_str = f"{folder_path_str} [Link-Only: Copy Restricted]"
+                else:
+                    raise
 
         conn.execute(
             """
@@ -519,7 +532,7 @@ def segregate_scanned_drive_files(
 
     conn.commit()
     _append_rows_to_master_sheet(gc, sheet_id, sheet_batch_rows)
-    return processed, skipped_dups
+    return processed, skipped_dups, fallback_link_only
 
 
 def upload_and_segregate_to_drive(
@@ -657,7 +670,10 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
 
     with st.expander("Destination Folder & Master Google Sheet Settings", expanded=False):
         c_id1, c_id2 = st.columns(2)
-        in_root = c_id1.text_input("Destination Google Drive Root Folder ID (Optional for Link Indexing)", value=root_folder_id)
+        in_root = c_id1.text_input(
+            "Destination Google Drive Root Folder ID (Optional for Link Indexing)",
+            value=root_folder_id,
+        )
         in_sheet = c_id2.text_input("Master Index Google Sheet ID (Optional)", value=sheet_id)
         if st.button("Save Destination IDs"):
             with open("gdrive_config.json", "w", encoding="utf-8") as f:
@@ -762,7 +778,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                     "Segregation Action:",
                     [
                         "Index Existing Drive Links Only (Recommended — No Duplicate Files)",
-                        "Copy into Structured Target Drive Folders (University/Batch/Program/Sem/Category) & Index",
+                        "Copy into Structured Target Drive Folders (Auto-Falls Back to Link for Locked Files)",
                     ],
                     horizontal=True,
                 )
@@ -777,7 +793,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                             st.error("Enter a Destination Google Drive Root Folder ID in settings above before copying files.")
                         else:
                             try:
-                                count, skipped = segregate_scanned_drive_files(
+                                count, skipped, fallback_cnt = segregate_scanned_drive_files(
                                     conn,
                                     drive_service,
                                     gc,
@@ -787,6 +803,8 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                                     copy_to_target_drive=copy_flag,
                                 )
                                 msg = f"Auto-segregated **{count} documents**! View them in Tab 3 (Inventory Report) or Tab 4 (Dropdown Explorer)."
+                                if fallback_cnt:
+                                    msg += f" ({fallback_cnt} copy-restricted file(s) automatically indexed via link.)"
                                 if skipped:
                                     msg += f" ({skipped} already-indexed duplicate(s) skipped.)"
                                 st.success(msg)
