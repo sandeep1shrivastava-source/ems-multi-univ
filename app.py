@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sqlite3
 import pandas as pd
 import streamlit as st
@@ -64,13 +64,11 @@ def get_connection():
 conn = get_connection()
 init_doc_repo_table(conn)
 
-# Enforce Email OTP / Google SSO Login and load role-based tab rights
 current_user = require_login_with_rights(conn)
 allowed_tabs = set(current_user.get("allowed_tabs", []))
 
 
 def _sanitize_df_for_editor(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensures unique string column names and uniform Arrow-safe cell types for st.data_editor."""
     clean_df = df.copy()
     seen = {}
     new_cols = []
@@ -112,7 +110,6 @@ def get_saved_universities() -> list[str]:
 
 
 def render_dashboard_document_finder(conn: sqlite3.Connection):
-    """Cascading Dashboard Document Finder backed by Master Google Sheet & SQLite."""
     st.subheader("Quick Academic Document Finder (Direct Google Drive Links)")
     st.caption(
         "Select any combination of University, Batch, Program, Semester, and Document Type to open the exact Drive file."
@@ -401,7 +398,6 @@ st.sidebar.header("Saved Hierarchy Filter")
 saved_univs = get_saved_universities()
 selected_filter_univ = st.sidebar.selectbox("Filter by University", ["All Universities"] + saved_univs)
 
-# Build navigation dynamically based on the logged-in user's assigned module rights
 tab_registry = [
     ("dashboard", "0. Dashboard & Document Finder"),
     ("schemes", "1. Document Upload & Scheme Setup"),

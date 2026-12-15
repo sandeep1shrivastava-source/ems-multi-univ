@@ -1,10 +1,10 @@
-import hashlib
-import json
+﻿import hashlib
 import random
 import smtplib
 import sqlite3
 import time
 from email.message import EmailMessage
+import pandas as pd
 import requests
 import streamlit as st
 from google_auth_oauthlib.flow import Flow
@@ -13,18 +13,19 @@ ALL_TAB_KEYS = [
     "dashboard",
     "schemes",
     "pre_exam",
-    "qb",
     "results",
+    "reports",
+    "qb",
     "segregator",
     "user_admin",
 ]
 
 ROLE_PRESETS = {
     "Super Admin": ALL_TAB_KEYS,
-    "Exam Controller": ["dashboard", "schemes", "pre_exam", "qb", "results", "segregator"],
-    "Academic Coordinator": ["dashboard", "schemes", "qb", "segregator"],
+    "Exam Controller": ["dashboard", "schemes", "pre_exam", "results", "reports", "qb", "segregator"],
+    "Academic Coordinator": ["dashboard", "schemes", "reports", "qb", "segregator"],
     "Question Bank Setter": ["dashboard", "qb"],
-    "Viewer / Faculty": ["dashboard"],
+    "Viewer / Faculty": ["dashboard", "reports"],
 }
 
 
@@ -42,7 +43,6 @@ def init_auth_tables(conn: sqlite3.Connection):
     """)
     conn.commit()
 
-    # Bootstrap initial Super Admin from st.secrets["admin_email"] if configured
     try:
         bootstrap_email = str(st.secrets.get("admin_email", "")).strip().lower()
         if bootstrap_email:
@@ -63,7 +63,6 @@ def _hash_otp(email: str, otp: str) -> str:
 
 
 def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
-    """Sends 6-digit OTP via [smtp] settings in st.secrets."""
     try:
         if "smtp" not in st.secrets:
             return False, "SMTP not configured in st.secrets"
@@ -97,7 +96,6 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str, full_name: s
     clean_email = email.strip().lower()
     total_users = conn.execute("SELECT COUNT(*) FROM ems_users").fetchone()[0]
 
-    # If database has 0 users yet, first verified login becomes Super Admin automatically
     if total_users == 0:
         conn.execute(
             """
@@ -129,7 +127,6 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str, full_name: s
 
 
 def _handle_google_sso_callback(conn: sqlite3.Connection):
-    """Handles Google SSO redirect when user is not yet logged into EMS."""
     if st.query_params.get("sso") != "1":
         return
     auth_code = st.query_params.get("code")
@@ -157,7 +154,11 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
         }
         flow = Flow.from_client_config(
             client_config,
-            scopes=["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"],
+            scopes=[
+                "openid",
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+            ],
             redirect_uri=sso_redirect,
             autogenerate_code_verifier=False,
         )
@@ -187,10 +188,6 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
 
 
 def require_login_with_rights(conn: sqlite3.Connection) -> dict:
-    """
-    Gatekeeper called at the top of app.py.
-    Returns the authenticated user's profile + allowed_tabs list, or stops execution until logged in.
-    """
     init_auth_tables(conn)
 
     if "ems_user" not in st.session_state:
@@ -273,7 +270,11 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
             }
             flow = Flow.from_client_config(
                 client_config,
-                scopes=["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"],
+                scopes=[
+                    "openid",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                    "https://www.googleapis.com/auth/userinfo.profile",
+                ],
                 redirect_uri=sso_redirect,
                 autogenerate_code_verifier=False,
             )
@@ -289,7 +290,6 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
 
 
 def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
-    """Admin UI to assign roles, module rights, and active status to users."""
     if "user_admin" not in current_user.get("allowed_tabs", []) and current_user.get("role") != "Super Admin":
         st.error("You do not have permission to manage user rights.")
         return
@@ -307,7 +307,7 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
             "Allowed Modules / Tabs (Customize Rights)",
             options=ALL_TAB_KEYS,
             default=default_perms,
-            help="dashboard | schemes | pre_exam | qb | results | segregator | user_admin",
+            help="dashboard | schemes | pre_exam | results | reports | qb | segregator | user_admin",
         )
         active_flag = st.checkbox("Account Active", value=True)
         submitted = st.form_submit_button("Save User & Assign Rights", type="primary")
@@ -343,7 +343,6 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
         "SELECT id, email, full_name, role, allowed_tabs, is_active, created_at FROM ems_users ORDER BY id"
     ).fetchall()
     if users_df:
-        import pandas as pd
         df_u = pd.DataFrame(
             users_df,
             columns=["ID", "Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
