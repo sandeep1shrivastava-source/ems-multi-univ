@@ -767,7 +767,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 autogenerate_code_verifier=False,
             )
             custom_state = st.session_state.get("ems_sid", "ems_drive")
-    auth_url, _ = flow.authorization_url(state=custom_state, 
+            auth_url, _ = flow.authorization_url(state=custom_state, 
                 prompt="consent", access_type="offline", include_granted_scopes="true"
             )
             st.warning("Click below to authorize Google Drive & Sheets access for this session.")
