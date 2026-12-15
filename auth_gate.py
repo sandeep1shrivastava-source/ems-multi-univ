@@ -1,7 +1,10 @@
 ﻿import os
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 
+import base64
 import hashlib
+import hmac
+import json
 import random
 import smtplib
 import sqlite3
@@ -31,6 +34,43 @@ ROLE_PRESETS = {
     "Question Bank Setter": ["dashboard", "qb"],
     "Viewer / Faculty": ["dashboard", "reports"],
 }
+
+
+def _signing_secret() -> bytes:
+    try:
+        raw = (
+            str(st.secrets.get("cookie_secret", ""))
+            or str(st.secrets.get("gcp_user_oauth", {}).get("client_secret", ""))
+            or str(st.secrets.get("admin_email", ""))
+            or "ems-multi-univ-fallback-key"
+        )
+        return raw.encode("utf-8")
+    except Exception:
+        return b"ems-multi-univ-fallback-key"
+
+
+def create_signed_session_token(email: str, ttl_seconds: int = 43200) -> str:
+    payload = json.dumps({"e": email.strip().lower(), "exp": int(time.time()) + ttl_seconds}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_signing_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+    return f"{b64}.{sig}"
+
+
+def verify_signed_session_token(token: str) -> str | None:
+    try:
+        if not token or "." not in token:
+            return None
+        b64, sig = token.rsplit(".", 1)
+        expected = hmac.new(_signing_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return str(data.get("e", "")).strip().lower() or None
+    except Exception:
+        return None
 
 
 def _get_rights_worksheet():
@@ -240,13 +280,25 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str) -> dict | No
 
 def require_login_with_rights(conn: sqlite3.Connection) -> dict:
     """
-    Loop-free Email OTP gate. Does NOT touch query_params or OAuth redirects,
-    leaving Google OAuth completely dedicated to Google Drive inside the Segregator tab.
+    Restores authenticated user from either st.session_state OR a signed token
+    carried in query_params ('sid') or Google OAuth callback ('state'), so OAuth
+    redirects back from Google Drive never kick the user back to the OTP screen.
     """
     init_auth_tables(conn)
 
+    if "ems_user" not in st.session_state:
+        candidate_token = st.query_params.get("sid") or st.query_params.get("state") or ""
+        verified_email = verify_signed_session_token(candidate_token)
+        if verified_email:
+            restored = _lookup_or_bootstrap_user(conn, verified_email)
+            if restored and not restored.get("blocked"):
+                st.session_state["ems_user"] = restored
+                st.session_state["ems_sid"] = create_signed_session_token(verified_email)
+
     if "ems_user" in st.session_state:
         user = st.session_state["ems_user"]
+        if "ems_sid" not in st.session_state:
+            st.session_state["ems_sid"] = create_signed_session_token(user["email"])
         with st.sidebar:
             st.markdown("---")
             st.markdown(f"**Signed in:** {user['full_name']}")
@@ -254,8 +306,10 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
             st.caption(f"Role: **{user['role']}**")
             if st.button("Logout", key="ems_logout_btn", use_container_width=True):
                 st.session_state.pop("ems_user", None)
+                st.session_state.pop("ems_sid", None)
                 st.session_state.pop("pending_otp", None)
                 st.session_state.pop("google_oauth_token", None)
+                st.query_params.clear()
                 st.rerun()
         return user
 
@@ -315,8 +369,11 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
                 or (team_pass and entered_clean == team_pass)
             ):
                 user_rec = _lookup_or_bootstrap_user(conn, pend["email"])
+                sid = create_signed_session_token(pend["email"])
                 st.session_state.pop("pending_otp", None)
                 st.session_state["ems_user"] = user_rec
+                st.session_state["ems_sid"] = sid
+                st.query_params["sid"] = sid
                 st.rerun()
             else:
                 st.error("Invalid OTP code. Please check and try again.")
