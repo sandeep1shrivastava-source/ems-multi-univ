@@ -4,9 +4,11 @@ import smtplib
 import sqlite3
 import time
 from email.message import EmailMessage
+import gspread
 import pandas as pd
 import requests
 import streamlit as st
+from google.oauth2.service_account import Credentials as ServiceCredentials
 from google_auth_oauthlib.flow import Flow
 
 ALL_TAB_KEYS = [
@@ -29,6 +31,87 @@ ROLE_PRESETS = {
 }
 
 
+def _get_rights_worksheet():
+    """Opens or creates the 'User_Rights' tab in Master Google Sheet if service account or OAuth token exists."""
+    try:
+        sheet_id = str(st.secrets.get("gsheet_index_id", "")).strip()
+        if not sheet_id:
+            return None
+        gc = None
+        if "google_oauth_token" in st.session_state:
+            from google.oauth2.credentials import Credentials as UserCredentials
+            creds = UserCredentials.from_authorized_user_info(st.session_state["google_oauth_token"])
+            gc = gspread.authorize(creds)
+        elif "gcp_service_account" in st.secrets:
+            creds = ServiceCredentials.from_service_account_info(
+                dict(st.secrets["gcp_service_account"]),
+                scopes=["https://www.googleapis.com/auth/spreadsheets"],
+            )
+            gc = gspread.authorize(creds)
+        if not gc:
+            return None
+        sh = gc.open_by_key(sheet_id)
+        try:
+            ws = sh.worksheet("User_Rights")
+        except Exception:
+            ws = sh.add_worksheet(title="User_Rights", rows=200, cols=6)
+            ws.append_row(["Email", "Full Name", "Role", "Allowed Modules", "Active"])
+        return ws
+    except Exception:
+        return None
+
+
+def _sync_sheet_to_sqlite(conn: sqlite3.Connection):
+    """Restores persistent user rights from Google Sheet 'User_Rights' tab into SQLite."""
+    ws = _get_rights_worksheet()
+    if not ws:
+        return
+    try:
+        records = ws.get_all_records()
+        for r in records:
+            em = str(r.get("Email", "")).strip().lower()
+            if "@" not in em:
+                continue
+            conn.execute(
+                """
+                INSERT INTO ems_users (email, full_name, role, allowed_tabs, is_active)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    full_name = excluded.full_name,
+                    role = excluded.role,
+                    allowed_tabs = excluded.allowed_tabs,
+                    is_active = excluded.is_active
+                """,
+                (
+                    em,
+                    str(r.get("Full Name", "")).strip(),
+                    str(r.get("Role", "Viewer / Faculty")).strip(),
+                    str(r.get("Allowed Modules", "dashboard")).strip(),
+                    1 if str(r.get("Active", "1")).strip() in ("1", "True", "true", "Yes", "YES") else 0,
+                ),
+            )
+        conn.commit()
+    except Exception:
+        pass
+
+
+def _sync_sqlite_to_sheet(conn: sqlite3.Connection):
+    """Saves SQLite ems_users back to Google Sheet 'User_Rights' tab for persistence."""
+    ws = _get_rights_worksheet()
+    if not ws:
+        return
+    try:
+        rows = conn.execute(
+            "SELECT email, full_name, role, allowed_tabs, is_active FROM ems_users ORDER BY id"
+        ).fetchall()
+        ws.clear()
+        ws.append_row(["Email", "Full Name", "Role", "Allowed Modules", "Active"])
+        if rows:
+            ws.append_rows([[r[0], r[1], r[2], r[3], int(r[4])] for r in rows])
+    except Exception:
+        pass
+
+
 def init_auth_tables(conn: sqlite3.Connection):
     conn.execute("""
         CREATE TABLE IF NOT EXISTS ems_users (
@@ -42,6 +125,10 @@ def init_auth_tables(conn: sqlite3.Connection):
         )
     """)
     conn.commit()
+
+    if not st.session_state.get("_rights_synced_once"):
+        _sync_sheet_to_sqlite(conn)
+        st.session_state["_rights_synced_once"] = True
 
     try:
         bootstrap_email = str(st.secrets.get("admin_email", "")).strip().lower()
@@ -70,7 +157,7 @@ def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
         host = smtp_cfg["host"]
         port = int(smtp_cfg.get("port", 587))
         user = smtp_cfg["username"]
-        password = smtp_cfg["password"]
+        password = str(smtp_cfg["password"]).replace(" ", "")
         sender = smtp_cfg.get("sender_email", user)
 
         msg = EmailMessage()
@@ -83,16 +170,28 @@ def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
             f"This code expires in 10 minutes. Do not share it with anyone."
         )
 
-        with smtplib.SMTP(host, port, timeout=15) as server:
-            server.starttls()
-            server.login(user, password)
-            server.send_message(msg)
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+                server.login(user, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(user, password)
+                server.send_message(msg)
         return True, "Sent"
     except Exception as e:
         return False, str(e)
 
 
-def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str, full_name: str = "") -> dict | None:
+def _lookup_or_bootstrap_user(
+    conn: sqlite3.Connection,
+    email: str,
+    full_name: str = "",
+    via_google_sso: bool = False,
+) -> dict | None:
     clean_email = email.strip().lower()
     total_users = conn.execute("SELECT COUNT(*) FROM ems_users").fetchone()[0]
 
@@ -111,6 +210,28 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str, full_name: s
         (clean_email,),
     ).fetchone()
 
+    # Auto-provision verified Google SSO accounts if domain is allowed or self-signup is enabled
+    if not row and via_google_sso:
+        domain = clean_email.split("@")[-1]
+        allowed_domains = [str(d).lower().strip() for d in st.secrets.get("allowed_google_domains", [])]
+        allow_any = bool(st.secrets.get("allow_any_google_signin", True))
+        if allow_any or domain in allowed_domains:
+            default_role = str(st.secrets.get("default_google_role", "Viewer / Faculty"))
+            default_tabs = ",".join(ROLE_PRESETS.get(default_role, ["dashboard", "reports"]))
+            conn.execute(
+                """
+                INSERT INTO ems_users (email, full_name, role, allowed_tabs, is_active)
+                VALUES (?, ?, ?, ?, 1)
+                """,
+                (clean_email, full_name or clean_email.split("@")[0], default_role, default_tabs),
+            )
+            conn.commit()
+            _sync_sqlite_to_sheet(conn)
+            row = conn.execute(
+                "SELECT email, full_name, role, allowed_tabs, is_active FROM ems_users WHERE LOWER(email) = ?",
+                (clean_email,),
+            ).fetchone()
+
     if not row:
         return None
     if int(row[4]) != 1:
@@ -127,8 +248,6 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str, full_name: s
 
 
 def _handle_google_sso_callback(conn: sqlite3.Connection):
-    if st.query_params.get("sso") != "1":
-        return
     auth_code = st.query_params.get("code")
     if not auth_code:
         return
@@ -140,8 +259,7 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
 
     try:
         oauth_cfg = dict(st.secrets["gcp_user_oauth"])
-        base_redirect = oauth_cfg["redirect_uri"].split("?")[0]
-        sso_redirect = f"{base_redirect}?sso=1"
+        redirect_uri = oauth_cfg["redirect_uri"].split("?")[0]
         client_config = {
             "web": {
                 "client_id": oauth_cfg["client_id"],
@@ -149,7 +267,7 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
                 "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
                 "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
                 "client_secret": oauth_cfg["client_secret"],
-                "redirect_uris": [sso_redirect],
+                "redirect_uris": [redirect_uri],
             }
         }
         flow = Flow.from_client_config(
@@ -159,7 +277,7 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
                 "https://www.googleapis.com/auth/userinfo.email",
                 "https://www.googleapis.com/auth/userinfo.profile",
             ],
-            redirect_uri=sso_redirect,
+            redirect_uri=redirect_uri,
             autogenerate_code_verifier=False,
         )
         flow.fetch_token(code=auth_code)
@@ -175,9 +293,9 @@ def _handle_google_sso_callback(conn: sqlite3.Connection):
             st.error("Google SSO did not return an email address.")
             return
 
-        user_rec = _lookup_or_bootstrap_user(conn, email, name)
+        user_rec = _lookup_or_bootstrap_user(conn, email, name, via_google_sso=True)
         if not user_rec:
-            st.error(f"Access denied: `{email}` is not registered in EMS. Ask a Super Admin to assign your role.")
+            st.error(f"Access denied: `{email}` is not authorized for EMS.")
         elif user_rec.get("blocked"):
             st.error(f"Account `{email}` is deactivated. Contact your administrator.")
         else:
@@ -206,9 +324,39 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
         return user
 
     st.title("Multi-University Examination Management System (EMS)")
-    st.subheader("Authorized Staff Login (Email OTP & Google SSO)")
+    st.subheader("Authorized Staff Login (Google SSO & Email OTP)")
 
-    tab_otp, tab_sso = st.tabs(["1. Email OTP Login", "2. Google SSO Login"])
+    tab_sso, tab_otp = st.tabs(["1. Google Account SSO Login", "2. Email OTP Login"])
+
+    with tab_sso:
+        st.write("Sign in directly using your authorized Google Account.")
+        try:
+            oauth_cfg = dict(st.secrets["gcp_user_oauth"])
+            redirect_uri = oauth_cfg["redirect_uri"].split("?")[0]
+            client_config = {
+                "web": {
+                    "client_id": oauth_cfg["client_id"],
+                    "project_id": oauth_cfg.get("project_id", ""),
+                    "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+                    "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+                    "client_secret": oauth_cfg["client_secret"],
+                    "redirect_uris": [redirect_uri],
+                }
+            }
+            flow = Flow.from_client_config(
+                client_config,
+                scopes=[
+                    "openid",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                    "https://www.googleapis.com/auth/userinfo.profile",
+                ],
+                redirect_uri=redirect_uri,
+                autogenerate_code_verifier=False,
+            )
+            sso_url, _ = flow.authorization_url(prompt="select_account")
+            st.link_button("Sign in with Google Account", sso_url, type="primary")
+        except Exception as e:
+            st.info(f"Google SSO requires `[gcp_user_oauth]` in Streamlit Secrets ({e}).")
 
     with tab_otp:
         email_in = st.text_input("Registered Institutional Email", placeholder="name@university.edu", key="login_email_in")
@@ -218,7 +366,7 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
             else:
                 user_preview = _lookup_or_bootstrap_user(conn, email_in)
                 if not user_preview:
-                    st.error("This email is not registered in EMS. Ask a Super Admin to add your email and role first.")
+                    st.error("This email is not registered in EMS. Ask a Super Admin to add your Google email first.")
                 elif user_preview.get("blocked"):
                     st.error("This account has been deactivated.")
                 else:
@@ -252,40 +400,6 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
                     st.session_state["ems_user"] = user_rec
                     st.rerun()
 
-    with tab_sso:
-        st.write("Sign in directly with your authorized Google Workspace / Gmail account.")
-        try:
-            oauth_cfg = dict(st.secrets["gcp_user_oauth"])
-            base_redirect = oauth_cfg["redirect_uri"].split("?")[0]
-            sso_redirect = f"{base_redirect}?sso=1"
-            client_config = {
-                "web": {
-                    "client_id": oauth_cfg["client_id"],
-                    "project_id": oauth_cfg.get("project_id", ""),
-                    "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
-                    "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
-                    "client_secret": oauth_cfg["client_secret"],
-                    "redirect_uris": [sso_redirect],
-                }
-            }
-            flow = Flow.from_client_config(
-                client_config,
-                scopes=[
-                    "openid",
-                    "https://www.googleapis.com/auth/userinfo.email",
-                    "https://www.googleapis.com/auth/userinfo.profile",
-                ],
-                redirect_uri=sso_redirect,
-                autogenerate_code_verifier=False,
-            )
-            sso_url, _ = flow.authorization_url(prompt="select_account")
-            st.link_button("Continue with Google SSO", sso_url, type="primary")
-            st.caption(
-                f"Note: Ensure `{sso_redirect}` is listed under Authorized redirect URIs in Google Cloud Console."
-            )
-        except Exception as e:
-            st.info(f"Google SSO requires `[gcp_user_oauth]` in Streamlit Secrets ({e}).")
-
     st.stop()
 
 
@@ -294,11 +408,14 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
         st.error("You do not have permission to manage user rights.")
         return
 
-    st.subheader("User Access & Role-Based Rights Management")
+    st.subheader("Google Account & User Rights Management")
+    st.caption(
+        "Assign module rights to any Google Account email. Changes save to SQLite and sync to your Master Google Sheet ('User_Rights' tab)."
+    )
 
     with st.form("add_or_update_user_form"):
         c1, c2, c3 = st.columns(3)
-        u_email = c1.text_input("User Email *", placeholder="coordinator@university.edu")
+        u_email = c1.text_input("Google Account Email *", placeholder="coordinator@gmail.com")
         u_name = c2.text_input("Full Name", placeholder="Dr. A. Sharma")
         u_role = c3.selectbox("Role Preset", list(ROLE_PRESETS.keys()))
 
@@ -310,11 +427,11 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
             help="dashboard | schemes | pre_exam | results | reports | qb | segregator | user_admin",
         )
         active_flag = st.checkbox("Account Active", value=True)
-        submitted = st.form_submit_button("Save User & Assign Rights", type="primary")
+        submitted = st.form_submit_button("Save Google Account Rights", type="primary")
 
         if submitted:
             if "@" not in u_email:
-                st.warning("Please enter a valid email address.")
+                st.warning("Please enter a valid Google email address.")
             elif not selected_tabs:
                 st.warning("Select at least one module right for this user.")
             else:
@@ -337,7 +454,8 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
                     ),
                 )
                 conn.commit()
-                st.success(f"Saved access rights for **{u_email.strip().lower()}** ({u_role})!")
+                _sync_sqlite_to_sheet(conn)
+                st.success(f"Saved rights for **{u_email.strip().lower()}** ({u_role})!")
 
     users_df = conn.execute(
         "SELECT id, email, full_name, role, allowed_tabs, is_active, created_at FROM ems_users ORDER BY id"
@@ -345,6 +463,6 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
     if users_df:
         df_u = pd.DataFrame(
             users_df,
-            columns=["ID", "Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
+            columns=["ID", "Google Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
         )
         st.dataframe(df_u, use_container_width=True)
