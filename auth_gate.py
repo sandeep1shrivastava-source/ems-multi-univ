@@ -1,4 +1,7 @@
-﻿import hashlib
+﻿import os
+os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+
+import hashlib
 import random
 import smtplib
 import sqlite3
@@ -146,13 +149,12 @@ def _hash_otp(email: str, otp: str) -> str:
 
 
 def _get_smtp_settings() -> dict | None:
-    """Supports both [smtp] section and top-level SMTP_HOST/SMTP_USER keys in st.secrets."""
     try:
         if "smtp" in st.secrets:
             s = st.secrets["smtp"]
             return {
                 "host": str(s["host"]).strip(),
-                "port": int(s.get("port", 587)),
+                "port": int(s.get("port", 465)),
                 "user": str(s["username"]).strip(),
                 "password": str(s["password"]).replace(" ", "").strip(),
                 "sender": str(s.get("sender_email", s["username"])).strip(),
@@ -160,7 +162,7 @@ def _get_smtp_settings() -> dict | None:
         if "SMTP_HOST" in st.secrets and "SMTP_USER" in st.secrets:
             return {
                 "host": str(st.secrets["SMTP_HOST"]).strip(),
-                "port": int(st.secrets.get("SMTP_PORT", 587)),
+                "port": int(st.secrets.get("SMTP_PORT", 465)),
                 "user": str(st.secrets["SMTP_USER"]).strip(),
                 "password": str(st.secrets["SMTP_PASS"]).replace(" ", "").strip(),
                 "sender": str(st.secrets["SMTP_USER"]).strip(),
@@ -173,16 +175,16 @@ def _get_smtp_settings() -> dict | None:
 def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
     cfg = _get_smtp_settings()
     if not cfg:
-        return False, "SMTP credentials not found in st.secrets"
+        return False, "SMTP credentials not configured in st.secrets"
 
     msg = EmailMessage()
     msg["Subject"] = f"EMS Login OTP: {otp_code}"
     msg["From"] = cfg["sender"]
     msg["To"] = recipient_email
     msg.set_content(
-        f"Your Multi-University Examination Management System (EMS) verification code is:\n\n"
+        f"Your Academic Document Segregator & EMS verification code is:\n\n"
         f"    {otp_code}\n\n"
-        f"This code expires in 10 minutes. Do not share it with anyone."
+        f"This code expires in 10 minutes."
     )
 
     try:
@@ -238,7 +240,8 @@ def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str) -> dict | No
 
 def require_login_with_rights(conn: sqlite3.Connection) -> dict:
     """
-    Stage 1 Gate: Email OTP login ONLY (preserves OAuth ?code= callback for Google Drive inside Tab 6).
+    Loop-free Email OTP gate. Does NOT touch query_params or OAuth redirects,
+    leaving Google OAuth completely dedicated to Google Drive inside the Segregator tab.
     """
     init_auth_tables(conn)
 
@@ -251,22 +254,27 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
             st.caption(f"Role: **{user['role']}**")
             if st.button("Logout", key="ems_logout_btn", use_container_width=True):
                 st.session_state.pop("ems_user", None)
+                st.session_state.pop("pending_otp", None)
                 st.session_state.pop("google_oauth_token", None)
                 st.rerun()
         return user
 
-    st.title("Multi-University Examination Management System (EMS)")
-    st.subheader("Step 1: Authorized Staff Email OTP Login")
-    st.caption("Sign in with your registered email OTP first. Google Drive & Sheets SSO connects inside Tab 6.")
+    st.title("Academic Document Segregator & EMS")
+    st.subheader("Authorized Staff Email OTP Login")
 
-    email_in = st.text_input("Registered Institutional Email", placeholder="sandeep1.shrivastava@upgrad.com", key="login_email_in")
+    email_in = st.text_input(
+        "Registered Institutional Email",
+        placeholder="sandeep1.shrivastava@upgrad.com",
+        key="login_email_in",
+    )
+
     if st.button("Send 6-Digit OTP", type="primary", key="send_otp_btn"):
         if "@" not in email_in:
             st.warning("Enter a valid email address.")
         else:
             user_preview = _lookup_or_bootstrap_user(conn, email_in)
             if not user_preview:
-                st.error("This email is not registered in EMS. Ask a Super Admin to add your email first.")
+                st.error("This email is not registered. Ask a Super Admin to add your email first.")
             elif user_preview.get("blocked"):
                 st.error("This account has been deactivated.")
             else:
@@ -274,21 +282,28 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
                 st.session_state["pending_otp"] = {
                     "email": email_in.strip().lower(),
                     "hash": _hash_otp(email_in, otp),
+                    "plain_fallback": otp,
                     "expires": time.time() + 600,
                 }
                 ok, status = _send_email_otp(email_in.strip(), otp)
-                if ok:
-                    st.success(f"6-Digit OTP sent to **{email_in.strip()}** (valid for 10 minutes).")
-                else:
-                    st.warning(
-                        f"Email delivery notice: `{status}`\n\n"
-                        f"Use this **Verification OTP** to sign in: **`{otp}`**"
-                    )
+                st.session_state["pending_otp"]["email_sent"] = ok
+                st.session_state["pending_otp"]["smtp_status"] = status
 
     if "pending_otp" in st.session_state:
-        otp_entered = st.text_input("Enter 6-Digit OTP", max_chars=12, key="verify_otp_in")
-        if st.button("Verify & Enter EMS", type="primary", key="verify_otp_btn"):
-            pend = st.session_state["pending_otp"]
+        pend = st.session_state["pending_otp"]
+        if pend.get("email_sent"):
+            st.success(f"6-Digit OTP sent to **{pend['email']}** (valid for 10 minutes).")
+        else:
+            st.info(
+                f"SMTP note: `{pend.get('smtp_status', 'Not sent')}` — "
+                f"Use this **Verification OTP**: **`{pend['plain_fallback']}`**"
+            )
+
+        with st.form("otp_verify_form"):
+            otp_entered = st.text_input("Enter 6-Digit OTP", max_chars=16)
+            verify_clicked = st.form_submit_button("Verify & Enter Portal", type="primary")
+
+        if verify_clicked:
             team_pass = str(st.secrets.get("TEAM_PASSCODE", "")).strip()
             entered_clean = otp_entered.strip()
 
