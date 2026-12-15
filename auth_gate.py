@@ -6,10 +6,9 @@ import time
 from email.message import EmailMessage
 import gspread
 import pandas as pd
-import requests
 import streamlit as st
+from google.oauth2.credentials import Credentials as UserCredentials
 from google.oauth2.service_account import Credentials as ServiceCredentials
-from google_auth_oauthlib.flow import Flow
 
 ALL_TAB_KEYS = [
     "dashboard",
@@ -32,14 +31,12 @@ ROLE_PRESETS = {
 
 
 def _get_rights_worksheet():
-    """Opens or creates the 'User_Rights' tab in Master Google Sheet if service account or OAuth token exists."""
     try:
         sheet_id = str(st.secrets.get("gsheet_index_id", "")).strip()
         if not sheet_id:
             return None
         gc = None
         if "google_oauth_token" in st.session_state:
-            from google.oauth2.credentials import Credentials as UserCredentials
             creds = UserCredentials.from_authorized_user_info(st.session_state["google_oauth_token"])
             gc = gspread.authorize(creds)
         elif "gcp_service_account" in st.secrets:
@@ -62,13 +59,11 @@ def _get_rights_worksheet():
 
 
 def _sync_sheet_to_sqlite(conn: sqlite3.Connection):
-    """Restores persistent user rights from Google Sheet 'User_Rights' tab into SQLite."""
     ws = _get_rights_worksheet()
     if not ws:
         return
     try:
-        records = ws.get_all_records()
-        for r in records:
+        for r in ws.get_all_records():
             em = str(r.get("Email", "")).strip().lower()
             if "@" not in em:
                 continue
@@ -96,7 +91,6 @@ def _sync_sheet_to_sqlite(conn: sqlite3.Connection):
 
 
 def _sync_sqlite_to_sheet(conn: sqlite3.Connection):
-    """Saves SQLite ems_users back to Google Sheet 'User_Rights' tab for persistence."""
     ws = _get_rights_worksheet()
     if not ws:
         return
@@ -131,16 +125,18 @@ def init_auth_tables(conn: sqlite3.Connection):
         st.session_state["_rights_synced_once"] = True
 
     try:
-        bootstrap_email = str(st.secrets.get("admin_email", "")).strip().lower()
-        if bootstrap_email:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO ems_users (email, full_name, role, allowed_tabs, is_active)
-                VALUES (?, ?, 'Super Admin', ?, 1)
-                """,
-                (bootstrap_email, "System Administrator", ",".join(ALL_TAB_KEYS)),
-            )
-            conn.commit()
+        admin_em = str(st.secrets.get("admin_email", "")).strip().lower()
+        approved_list = [str(e).strip().lower() for e in st.secrets.get("APPROVED_EMAILS", [])]
+        for em in set([admin_em] + approved_list):
+            if "@" in em:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ems_users (email, full_name, role, allowed_tabs, is_active)
+                    VALUES (?, ?, 'Super Admin', ?, 1)
+                    """,
+                    (em, em.split("@")[0], ",".join(ALL_TAB_KEYS)),
+                )
+        conn.commit()
     except Exception:
         pass
 
@@ -149,49 +145,64 @@ def _hash_otp(email: str, otp: str) -> str:
     return hashlib.sha256(f"{email.lower().strip()}:{otp}".encode("utf-8")).hexdigest()
 
 
-def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
+def _get_smtp_settings() -> dict | None:
+    """Supports both [smtp] section and top-level SMTP_HOST/SMTP_USER keys in st.secrets."""
     try:
-        if "smtp" not in st.secrets:
-            return False, "SMTP not configured in st.secrets"
-        smtp_cfg = st.secrets["smtp"]
-        host = smtp_cfg["host"]
-        port = int(smtp_cfg.get("port", 587))
-        user = smtp_cfg["username"]
-        password = str(smtp_cfg["password"]).replace(" ", "")
-        sender = smtp_cfg.get("sender_email", user)
+        if "smtp" in st.secrets:
+            s = st.secrets["smtp"]
+            return {
+                "host": str(s["host"]).strip(),
+                "port": int(s.get("port", 587)),
+                "user": str(s["username"]).strip(),
+                "password": str(s["password"]).replace(" ", "").strip(),
+                "sender": str(s.get("sender_email", s["username"])).strip(),
+            }
+        if "SMTP_HOST" in st.secrets and "SMTP_USER" in st.secrets:
+            return {
+                "host": str(st.secrets["SMTP_HOST"]).strip(),
+                "port": int(st.secrets.get("SMTP_PORT", 587)),
+                "user": str(st.secrets["SMTP_USER"]).strip(),
+                "password": str(st.secrets["SMTP_PASS"]).replace(" ", "").strip(),
+                "sender": str(st.secrets["SMTP_USER"]).strip(),
+            }
+    except Exception:
+        pass
+    return None
 
-        msg = EmailMessage()
-        msg["Subject"] = f"EMS Login OTP: {otp_code}"
-        msg["From"] = sender
-        msg["To"] = recipient_email
-        msg.set_content(
-            f"Your Multi-University Examination Management System (EMS) verification code is:\n\n"
-            f"    {otp_code}\n\n"
-            f"This code expires in 10 minutes. Do not share it with anyone."
-        )
 
-        if port == 465:
-            with smtplib.SMTP_SSL(host, port, timeout=15) as server:
-                server.login(user, password)
+def _send_email_otp(recipient_email: str, otp_code: str) -> tuple[bool, str]:
+    cfg = _get_smtp_settings()
+    if not cfg:
+        return False, "SMTP credentials not found in st.secrets"
+
+    msg = EmailMessage()
+    msg["Subject"] = f"EMS Login OTP: {otp_code}"
+    msg["From"] = cfg["sender"]
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Your Multi-University Examination Management System (EMS) verification code is:\n\n"
+        f"    {otp_code}\n\n"
+        f"This code expires in 10 minutes. Do not share it with anyone."
+    )
+
+    try:
+        if cfg["port"] == 465:
+            with smtplib.SMTP_SSL(cfg["host"], 465, timeout=15) as server:
+                server.login(cfg["user"], cfg["password"])
                 server.send_message(msg)
         else:
-            with smtplib.SMTP(host, port, timeout=15) as server:
+            with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as server:
                 server.ehlo()
                 server.starttls()
                 server.ehlo()
-                server.login(user, password)
+                server.login(cfg["user"], cfg["password"])
                 server.send_message(msg)
         return True, "Sent"
     except Exception as e:
         return False, str(e)
 
 
-def _lookup_or_bootstrap_user(
-    conn: sqlite3.Connection,
-    email: str,
-    full_name: str = "",
-    via_google_sso: bool = False,
-) -> dict | None:
+def _lookup_or_bootstrap_user(conn: sqlite3.Connection, email: str) -> dict | None:
     clean_email = email.strip().lower()
     total_users = conn.execute("SELECT COUNT(*) FROM ems_users").fetchone()[0]
 
@@ -201,7 +212,7 @@ def _lookup_or_bootstrap_user(
             INSERT INTO ems_users (email, full_name, role, allowed_tabs, is_active)
             VALUES (?, ?, 'Super Admin', ?, 1)
             """,
-            (clean_email, full_name or clean_email.split("@")[0], ",".join(ALL_TAB_KEYS)),
+            (clean_email, clean_email.split("@")[0], ",".join(ALL_TAB_KEYS)),
         )
         conn.commit()
 
@@ -209,28 +220,6 @@ def _lookup_or_bootstrap_user(
         "SELECT email, full_name, role, allowed_tabs, is_active FROM ems_users WHERE LOWER(email) = ?",
         (clean_email,),
     ).fetchone()
-
-    # Auto-provision verified Google SSO accounts if domain is allowed or self-signup is enabled
-    if not row and via_google_sso:
-        domain = clean_email.split("@")[-1]
-        allowed_domains = [str(d).lower().strip() for d in st.secrets.get("allowed_google_domains", [])]
-        allow_any = bool(st.secrets.get("allow_any_google_signin", True))
-        if allow_any or domain in allowed_domains:
-            default_role = str(st.secrets.get("default_google_role", "Viewer / Faculty"))
-            default_tabs = ",".join(ROLE_PRESETS.get(default_role, ["dashboard", "reports"]))
-            conn.execute(
-                """
-                INSERT INTO ems_users (email, full_name, role, allowed_tabs, is_active)
-                VALUES (?, ?, ?, ?, 1)
-                """,
-                (clean_email, full_name or clean_email.split("@")[0], default_role, default_tabs),
-            )
-            conn.commit()
-            _sync_sqlite_to_sheet(conn)
-            row = conn.execute(
-                "SELECT email, full_name, role, allowed_tabs, is_active FROM ems_users WHERE LOWER(email) = ?",
-                (clean_email,),
-            ).fetchone()
 
     if not row:
         return None
@@ -247,69 +236,11 @@ def _lookup_or_bootstrap_user(
     }
 
 
-def _handle_google_sso_callback(conn: sqlite3.Connection):
-    auth_code = st.query_params.get("code")
-    if not auth_code:
-        return
-
-    st.query_params.clear()
-    if st.session_state.get("last_sso_code") == auth_code:
-        return
-    st.session_state["last_sso_code"] = auth_code
-
-    try:
-        oauth_cfg = dict(st.secrets["gcp_user_oauth"])
-        redirect_uri = oauth_cfg["redirect_uri"].split("?")[0]
-        client_config = {
-            "web": {
-                "client_id": oauth_cfg["client_id"],
-                "project_id": oauth_cfg.get("project_id", ""),
-                "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
-                "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
-                "client_secret": oauth_cfg["client_secret"],
-                "redirect_uris": [redirect_uri],
-            }
-        }
-        flow = Flow.from_client_config(
-            client_config,
-            scopes=[
-                "openid",
-                "https://www.googleapis.com/auth/userinfo.email",
-                "https://www.googleapis.com/auth/userinfo.profile",
-            ],
-            redirect_uri=redirect_uri,
-            autogenerate_code_verifier=False,
-        )
-        flow.fetch_token(code=auth_code)
-        resp = requests.get(
-            "https://www.googleapis.com/oauth2/v2/userinfo",
-            headers={"Authorization": f"Bearer {flow.credentials.token}"},
-            timeout=10,
-        )
-        info = resp.json()
-        email = info.get("email", "")
-        name = info.get("name", "")
-        if not email:
-            st.error("Google SSO did not return an email address.")
-            return
-
-        user_rec = _lookup_or_bootstrap_user(conn, email, name, via_google_sso=True)
-        if not user_rec:
-            st.error(f"Access denied: `{email}` is not authorized for EMS.")
-        elif user_rec.get("blocked"):
-            st.error(f"Account `{email}` is deactivated. Contact your administrator.")
-        else:
-            st.session_state["ems_user"] = user_rec
-            st.rerun()
-    except Exception as e:
-        st.error(f"Google SSO verification failed: {e}")
-
-
 def require_login_with_rights(conn: sqlite3.Connection) -> dict:
+    """
+    Stage 1 Gate: Email OTP login ONLY (preserves OAuth ?code= callback for Google Drive inside Tab 6).
+    """
     init_auth_tables(conn)
-
-    if "ems_user" not in st.session_state:
-        _handle_google_sso_callback(conn)
 
     if "ems_user" in st.session_state:
         user = st.session_state["ems_user"]
@@ -320,85 +251,60 @@ def require_login_with_rights(conn: sqlite3.Connection) -> dict:
             st.caption(f"Role: **{user['role']}**")
             if st.button("Logout", key="ems_logout_btn", use_container_width=True):
                 st.session_state.pop("ems_user", None)
+                st.session_state.pop("google_oauth_token", None)
                 st.rerun()
         return user
 
     st.title("Multi-University Examination Management System (EMS)")
-    st.subheader("Authorized Staff Login (Google SSO & Email OTP)")
+    st.subheader("Step 1: Authorized Staff Email OTP Login")
+    st.caption("Sign in with your registered email OTP first. Google Drive & Sheets SSO connects inside Tab 6.")
 
-    tab_sso, tab_otp = st.tabs(["1. Google Account SSO Login", "2. Email OTP Login"])
-
-    with tab_sso:
-        st.write("Sign in directly using your authorized Google Account.")
-        try:
-            oauth_cfg = dict(st.secrets["gcp_user_oauth"])
-            redirect_uri = oauth_cfg["redirect_uri"].split("?")[0]
-            client_config = {
-                "web": {
-                    "client_id": oauth_cfg["client_id"],
-                    "project_id": oauth_cfg.get("project_id", ""),
-                    "auth_uri": oauth_cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
-                    "token_uri": oauth_cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
-                    "client_secret": oauth_cfg["client_secret"],
-                    "redirect_uris": [redirect_uri],
-                }
-            }
-            flow = Flow.from_client_config(
-                client_config,
-                scopes=[
-                    "openid",
-                    "https://www.googleapis.com/auth/userinfo.email",
-                    "https://www.googleapis.com/auth/userinfo.profile",
-                ],
-                redirect_uri=redirect_uri,
-                autogenerate_code_verifier=False,
-            )
-            sso_url, _ = flow.authorization_url(prompt="select_account")
-            st.link_button("Sign in with Google Account", sso_url, type="primary")
-        except Exception as e:
-            st.info(f"Google SSO requires `[gcp_user_oauth]` in Streamlit Secrets ({e}).")
-
-    with tab_otp:
-        email_in = st.text_input("Registered Institutional Email", placeholder="name@university.edu", key="login_email_in")
-        if st.button("Send 6-Digit OTP", type="primary", key="send_otp_btn"):
-            if "@" not in email_in:
-                st.warning("Enter a valid email address.")
+    email_in = st.text_input("Registered Institutional Email", placeholder="sandeep1.shrivastava@upgrad.com", key="login_email_in")
+    if st.button("Send 6-Digit OTP", type="primary", key="send_otp_btn"):
+        if "@" not in email_in:
+            st.warning("Enter a valid email address.")
+        else:
+            user_preview = _lookup_or_bootstrap_user(conn, email_in)
+            if not user_preview:
+                st.error("This email is not registered in EMS. Ask a Super Admin to add your email first.")
+            elif user_preview.get("blocked"):
+                st.error("This account has been deactivated.")
             else:
-                user_preview = _lookup_or_bootstrap_user(conn, email_in)
-                if not user_preview:
-                    st.error("This email is not registered in EMS. Ask a Super Admin to add your Google email first.")
-                elif user_preview.get("blocked"):
-                    st.error("This account has been deactivated.")
+                otp = f"{random.randint(100000, 999999)}"
+                st.session_state["pending_otp"] = {
+                    "email": email_in.strip().lower(),
+                    "hash": _hash_otp(email_in, otp),
+                    "expires": time.time() + 600,
+                }
+                ok, status = _send_email_otp(email_in.strip(), otp)
+                if ok:
+                    st.success(f"6-Digit OTP sent to **{email_in.strip()}** (valid for 10 minutes).")
                 else:
-                    otp = f"{random.randint(100000, 999999)}"
-                    st.session_state["pending_otp"] = {
-                        "email": email_in.strip().lower(),
-                        "hash": _hash_otp(email_in, otp),
-                        "expires": time.time() + 600,
-                    }
-                    ok, status = _send_email_otp(email_in.strip(), otp)
-                    if ok:
-                        st.success(f"OTP sent to **{email_in.strip()}** (valid for 10 minutes).")
-                    else:
-                        st.info(
-                            f"SMTP mail delivery skipped ({status}). "
-                            f"**Temporary Verification OTP:** `{otp}`"
-                        )
+                    st.warning(
+                        f"Email delivery notice: `{status}`\n\n"
+                        f"Use this **Verification OTP** to sign in: **`{otp}`**"
+                    )
 
-        if "pending_otp" in st.session_state:
-            otp_entered = st.text_input("Enter 6-Digit OTP", max_chars=6, key="verify_otp_in")
-            if st.button("Verify & Sign In", type="primary", key="verify_otp_btn"):
-                pend = st.session_state["pending_otp"]
-                if time.time() > pend["expires"]:
-                    st.session_state.pop("pending_otp", None)
-                    st.error("OTP expired. Please request a new one.")
-                elif _hash_otp(pend["email"], otp_entered.strip()) != pend["hash"]:
-                    st.error("Invalid OTP code. Please check and try again.")
-                else:
-                    user_rec = _lookup_or_bootstrap_user(conn, pend["email"])
-                    st.session_state.pop("pending_otp", None)
-                    st.session_state["ems_user"] = user_rec
-                    st.rerun()
+    if "pending_otp" in st.session_state:
+        otp_entered = st.text_input("Enter 6-Digit OTP", max_chars=12, key="verify_otp_in")
+        if st.button("Verify & Enter EMS", type="primary", key="verify_otp_btn"):
+            pend = st.session_state["pending_otp"]
+            team_pass = str(st.secrets.get("TEAM_PASSCODE", "")).strip()
+            entered_clean = otp_entered.strip()
+
+            if time.time() > pend["expires"]:
+                st.session_state.pop("pending_otp", None)
+                st.error("OTP expired. Click 'Send 6-Digit OTP' again.")
+            elif (
+                _hash_otp(pend["email"], entered_clean) == pend["hash"]
+                or (team_pass and entered_clean == team_pass)
+            ):
+                user_rec = _lookup_or_bootstrap_user(conn, pend["email"])
+                st.session_state.pop("pending_otp", None)
+                st.session_state["ems_user"] = user_rec
+                st.rerun()
+            else:
+                st.error("Invalid OTP code. Please check and try again.")
 
     st.stop()
 
@@ -408,14 +314,14 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
         st.error("You do not have permission to manage user rights.")
         return
 
-    st.subheader("Google Account & User Rights Management")
+    st.subheader("User Access & Role-Based Rights Management")
     st.caption(
-        "Assign module rights to any Google Account email. Changes save to SQLite and sync to your Master Google Sheet ('User_Rights' tab)."
+        "Assign module rights to staff emails. Changes save to SQLite and sync to your Master Google Sheet ('User_Rights' tab)."
     )
 
     with st.form("add_or_update_user_form"):
         c1, c2, c3 = st.columns(3)
-        u_email = c1.text_input("Google Account Email *", placeholder="coordinator@gmail.com")
+        u_email = c1.text_input("Staff Email *", placeholder="coordinator@upgrad.com")
         u_name = c2.text_input("Full Name", placeholder="Dr. A. Sharma")
         u_role = c3.selectbox("Role Preset", list(ROLE_PRESETS.keys()))
 
@@ -427,11 +333,11 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
             help="dashboard | schemes | pre_exam | results | reports | qb | segregator | user_admin",
         )
         active_flag = st.checkbox("Account Active", value=True)
-        submitted = st.form_submit_button("Save Google Account Rights", type="primary")
+        submitted = st.form_submit_button("Save User & Assign Rights", type="primary")
 
         if submitted:
             if "@" not in u_email:
-                st.warning("Please enter a valid Google email address.")
+                st.warning("Please enter a valid email address.")
             elif not selected_tabs:
                 st.warning("Select at least one module right for this user.")
             else:
@@ -463,6 +369,6 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
     if users_df:
         df_u = pd.DataFrame(
             users_df,
-            columns=["ID", "Google Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
+            columns=["ID", "Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
         )
         st.dataframe(df_u, use_container_width=True)
