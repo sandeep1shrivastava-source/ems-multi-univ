@@ -2,12 +2,18 @@ import json
 import sqlite3
 import pandas as pd
 import streamlit as st
+from auth_gate import require_login_with_rights, render_user_rights_admin_tab
+from doc_segregator import (
+    _get_google_clients,
+    _load_repository_dataframe,
+    init_doc_repo_table,
+    render_doc_segregator_tab,
+)
 from parser_engine import parse_uploaded_scheme
 from pre_exam import render_pre_exam_tab
-from result_engine import render_result_engine_tab
-from report_generator import render_reports_tab
 from question_bank import render_question_bank_tab
-from doc_segregator import render_doc_segregator_tab
+from report_generator import render_reports_tab
+from result_engine import render_result_engine_tab
 
 st.set_page_config(page_title="Multi-University EMS", layout="wide")
 
@@ -56,6 +62,32 @@ def get_connection():
 
 
 conn = get_connection()
+init_doc_repo_table(conn)
+
+# Enforce Email OTP / Google SSO Login and load role-based tab rights
+current_user = require_login_with_rights(conn)
+allowed_tabs = set(current_user.get("allowed_tabs", []))
+
+
+def _sanitize_df_for_editor(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensures unique string column names and uniform Arrow-safe cell types for st.data_editor."""
+    clean_df = df.copy()
+    seen = {}
+    new_cols = []
+    for idx, col in enumerate(clean_df.columns):
+        base = str(col).strip() if col is not None and str(col).strip() else f"Column_{idx + 1}"
+        if base in seen:
+            seen[base] += 1
+            new_cols.append(f"{base}_{seen[base]}")
+        else:
+            seen[base] = 0
+            new_cols.append(base)
+    clean_df.columns = new_cols
+
+    for col in clean_df.columns:
+        if clean_df[col].dtype == "object":
+            clean_df[col] = clean_df[col].fillna("").astype(str)
+    return clean_df
 
 
 def save_university_if_new(univ_name: str):
@@ -66,28 +98,120 @@ def save_university_if_new(univ_name: str):
 
 
 def get_saved_universities() -> list[str]:
-    rows = conn.execute("SELECT name FROM universities ORDER BY name").fetchall()
+    rows = conn.execute("""
+        SELECT name FROM universities
+        UNION
+        SELECT DISTINCT university_name FROM schemes WHERE TRIM(university_name) != ''
+        UNION
+        SELECT DISTINCT university_name FROM academic_documents WHERE TRIM(university_name) != ''
+        ORDER BY 1
+    """).fetchall()
     defaults = ["Savitribai Phule Pune University", "University of Mumbai"]
-    existing = [r[0] for r in rows]
+    existing = [r[0] for r in rows if r[0]]
     return sorted(list(set(defaults + existing)))
 
 
-st.title("Multi-University Examination Management System")
+def render_dashboard_document_finder(conn: sqlite3.Connection):
+    """Cascading Dashboard Document Finder backed by Master Google Sheet & SQLite."""
+    st.subheader("Quick Academic Document Finder (Direct Google Drive Links)")
+    st.caption(
+        "Select any combination of University, Batch, Program, Semester, and Document Type to open the exact Drive file."
+    )
 
-st.sidebar.header("Saved Hierarchy Filter")
-saved_univs = get_saved_universities()
-selected_filter_univ = st.sidebar.selectbox("Filter by University", ["All Universities"] + saved_univs)
+    _, gc, _, sheet_id = _get_google_clients()
+    df = _load_repository_dataframe(conn, gc, sheet_id)
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "1. Document Upload & Scheme Setup",
-    "2. Pre & Conduct Exam",
-    "3. Marks & Result Engine",
-    "4. Custom University Reports",
-    "5. Question Bank & Paper Generator",
-    "6. Drive Document Segregator (SLM/MCQ/FAQ)",
-])
+    if df.empty or "Google Drive Link" not in df.columns:
+        st.info(
+            "No segregated documents indexed yet. Scan a Google Drive folder in the "
+            "**Drive Document Segregator** tab to populate these dropdowns automatically."
+        )
+        return
 
-with tab1:
+    df = df[df["Google Drive Link"].astype(str).str.strip() != ""].copy()
+    if df.empty:
+        st.info("No clickable Google Drive links found yet.")
+        return
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Indexed Docs", len(df))
+    k2.metric("Universities", df["University"].nunique())
+    k3.metric("Programs", df["Program"].nunique())
+    k4.metric("Categories", df["Category"].nunique())
+
+    st.divider()
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    with c1:
+        u_opts = ["All"] + sorted(df["University"].astype(str).unique().tolist())
+        sel_u = st.selectbox("1. University", u_opts, key="dash_doc_u")
+        if sel_u != "All":
+            df = df[df["University"].astype(str) == sel_u]
+    with c2:
+        b_opts = ["All"] + sorted(df["Batch"].astype(str).unique().tolist())
+        sel_b = st.selectbox("2. Batch", b_opts, key="dash_doc_b")
+        if sel_b != "All":
+            df = df[df["Batch"].astype(str) == sel_b]
+    with c3:
+        p_opts = ["All"] + sorted(df["Program"].astype(str).unique().tolist())
+        sel_p = st.selectbox("3. Program", p_opts, key="dash_doc_p")
+        if sel_p != "All":
+            df = df[df["Program"].astype(str) == sel_p]
+    with c4:
+        s_opts = ["All"] + sorted(df["Semester"].astype(str).unique().tolist())
+        sel_s = st.selectbox("4. Semester", s_opts, key="dash_doc_s")
+        if sel_s != "All":
+            df = df[df["Semester"].astype(str) == sel_s]
+    with c5:
+        c_opts = ["All"] + sorted(df["Category"].astype(str).unique().tolist())
+        sel_c = st.selectbox("5. Document Type", c_opts, key="dash_doc_c")
+        if sel_c != "All":
+            df = df[df["Category"].astype(str) == sel_c]
+
+    if df.empty:
+        st.warning("No documents match this exact filter combination. Reset one of the dropdowns to 'All'.")
+        return
+
+    d1, d2 = st.columns([3, 1])
+    with d1:
+        chosen_doc = st.selectbox(
+            f"6. Select Matching Document ({len(df)} found)",
+            df["File Name"].astype(str).tolist(),
+            key="dash_doc_file",
+        )
+    matched = df[df["File Name"].astype(str) == chosen_doc].iloc[0]
+
+    with d2:
+        st.write("")
+        st.write("")
+        st.link_button(
+            "Open Selected Document",
+            str(matched["Google Drive Link"]),
+            type="primary",
+            use_container_width=True,
+        )
+
+    if "Folder Path" in matched and str(matched["Folder Path"]).strip():
+        st.caption(f"Saved Location Path: `{matched['Folder Path']}`")
+
+    with st.expander(f"View All {len(df)} Matching Documents & Direct Links", expanded=True):
+        display_cols = [
+            c
+            for c in ["University", "Batch", "Program", "Semester", "Subject Code", "Category", "File Name", "Google Drive Link"]
+            if c in df.columns
+        ]
+        st.dataframe(
+            df[display_cols],
+            column_config={
+                "Google Drive Link": st.column_config.LinkColumn(
+                    "Google Drive Link", display_text="Open Document"
+                )
+            },
+            use_container_width=True,
+        )
+
+
+def render_scheme_setup_tab(selected_filter_univ: str, saved_univs: list[str]):
     st.subheader("Step A: Upload University Criteria or Syllabus (PDF, Excel, CSV, TXT, DOC, DOCX)")
     uploaded_doc = st.file_uploader(
         "Upload Any Scheme / Syllabus / Criteria Document",
@@ -105,9 +229,10 @@ with tab1:
             f"Multi-University Examination Criteria Sheet detected! Found **{len(parsed['criteria_df'])} universities**."
         )
         edited_matrix_df = st.data_editor(
-            parsed["criteria_df"],
+            _sanitize_df_for_editor(parsed["criteria_df"]),
             num_rows="dynamic",
             use_container_width=True,
+            key="edited_matrix_editor",
         )
 
         m_col1, m_col2, m_col3 = st.columns(3)
@@ -213,7 +338,12 @@ with tab1:
             atkt_limit = st.number_input("Max ATKT / Backlogs Allowed", min_value=0, max_value=10, value=4)
 
         st.subheader("Step C: Verify or Edit Extracted Subjects")
-        edited_subjects_df = st.data_editor(extracted_df, num_rows="dynamic", use_container_width=True)
+        edited_subjects_df = st.data_editor(
+            _sanitize_df_for_editor(extracted_df),
+            num_rows="dynamic",
+            use_container_width=True,
+            key="edited_subjects_editor",
+        )
 
         if st.button("Approve & Lock Scheme Locally", type="primary"):
             if not university_name.strip():
@@ -264,17 +394,52 @@ with tab1:
         )
     st.dataframe(saved_df, use_container_width=True)
 
-with tab2:
-    render_pre_exam_tab(conn)
 
-with tab3:
-    render_result_engine_tab(conn)
+st.title("Multi-University Examination Management System")
 
-with tab4:
-    render_reports_tab(conn)
+st.sidebar.header("Saved Hierarchy Filter")
+saved_univs = get_saved_universities()
+selected_filter_univ = st.sidebar.selectbox("Filter by University", ["All Universities"] + saved_univs)
 
-with tab5:
-    render_question_bank_tab(conn)
+# Build navigation dynamically based on the logged-in user's assigned module rights
+tab_registry = [
+    ("dashboard", "0. Dashboard & Document Finder"),
+    ("schemes", "1. Document Upload & Scheme Setup"),
+    ("pre_exam", "2. Pre & Conduct Exam"),
+    ("results", "3. Marks & Result Engine"),
+    ("reports", "4. Custom University Reports"),
+    ("qb", "5. Question Bank & Paper Generator"),
+    ("segregator", "6. Drive Document Segregator (SLM/MCQ/FAQ)"),
+    ("user_admin", "7. User Rights & Roles"),
+]
 
-with tab6:
-    render_doc_segregator_tab(conn)
+visible_tabs = [
+    (key, label)
+    for key, label in tab_registry
+    if key in allowed_tabs or current_user.get("role") == "Super Admin"
+]
+
+if not visible_tabs:
+    st.error("No module rights have been assigned to your account yet. Contact your Super Admin.")
+    st.stop()
+
+rendered_tabs = st.tabs([label for _, label in visible_tabs])
+
+for tab_container, (tab_key, _) in zip(rendered_tabs, visible_tabs):
+    with tab_container:
+        if tab_key == "dashboard":
+            render_dashboard_document_finder(conn)
+        elif tab_key == "schemes":
+            render_scheme_setup_tab(selected_filter_univ, saved_univs)
+        elif tab_key == "pre_exam":
+            render_pre_exam_tab(conn)
+        elif tab_key == "results":
+            render_result_engine_tab(conn)
+        elif tab_key == "reports":
+            render_reports_tab(conn)
+        elif tab_key == "qb":
+            render_question_bank_tab(conn)
+        elif tab_key == "segregator":
+            render_doc_segregator_tab(conn)
+        elif tab_key == "user_admin":
+            render_user_rights_admin_tab(conn, current_user)
