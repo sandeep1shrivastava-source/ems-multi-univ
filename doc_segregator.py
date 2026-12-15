@@ -165,7 +165,10 @@ def _get_google_clients():
 
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
+        saved_sid = st.session_state.get("ems_sid", "")
         st.query_params.clear()
+        if saved_sid:
+            st.query_params["sid"] = saved_sid
         if st.session_state.get("last_used_oauth_code") != auth_code:
             st.session_state["last_used_oauth_code"] = auth_code
             try:
@@ -763,7 +766,8 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 redirect_uri=oauth_cfg["redirect_uri"],
                 autogenerate_code_verifier=False,
             )
-            auth_url, _ = flow.authorization_url(
+            custom_state = st.session_state.get("ems_sid", "ems_drive")
+    auth_url, _ = flow.authorization_url(state=custom_state, 
                 prompt="consent", access_type="offline", include_granted_scopes="true"
             )
             st.warning("Click below to authorize Google Drive & Sheets access for this session.")
