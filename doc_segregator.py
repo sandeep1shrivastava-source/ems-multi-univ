@@ -47,6 +47,29 @@ UNIVERSITY_ALIASES = [
     (r"\bsrm\b", "SRM Institute of Science and Technology"),
 ]
 
+GENERIC_FOLDER_NAMES = {
+    "",
+    "/",
+    "my drive",
+    "shared drive",
+    "shared drives",
+    "syllabus",
+    "schemes",
+    "slm",
+    "mcq",
+    "qb",
+    "question bank",
+    "faq",
+    "notes",
+    "study material",
+    "assignments",
+    "lab",
+    "old",
+    "new",
+    "final",
+    "documents",
+}
+
 
 def init_doc_repo_table(conn: sqlite3.Connection):
     conn.execute("""
@@ -196,19 +219,73 @@ def _get_google_clients():
     return None, None, root_folder_id, sheet_id
 
 
+def _normalize_university_label(raw_text: str) -> str:
+    """Maps short folder codes (CU, VGU, KUK, etc.) to full names or cleans the folder name itself."""
+    cleaned = re.sub(r"^(?:do\s*not\s*use|dnd)\s*[_-]*\s*", "", raw_text.strip(), flags=re.I).strip()
+    norm = re.sub(r"[_/\\-]+", " ", cleaned).lower()
+    for pat, label in UNIVERSITY_ALIASES:
+        if re.search(pat, norm, re.I):
+            return label
+    return cleaned
+
+
+def _detect_university_from_drive(
+    rel_path: str,
+    file_name: str,
+    root_folder_name: str,
+    known_univs: list[str],
+    default_univ: str,
+) -> str:
+    """
+    Priority order for University name:
+    1. Top-level subfolder name inside the scanned Drive link (e.g., 'CU', 'VGU', 'KUK', 'Periyar', 'Jain')
+    2. Scanned root folder's own name (if user pasted a direct link to one university's folder)
+    3. Alias / known university match inside deeper path or filename
+    4. Fallback dropdown (only if none of the above identify a folder/university)
+    """
+    # 1. Check top-level subfolder in rel_path first
+    if rel_path and rel_path != "/":
+        top_folder = rel_path.split("/")[0].strip()
+        if top_folder.lower() not in GENERIC_FOLDER_NAMES:
+            return _normalize_university_label(top_folder)
+
+    # 2. Check the scanned root folder's own name if file sits directly at '/'
+    if root_folder_name and root_folder_name.strip().lower() not in GENERIC_FOLDER_NAMES:
+        norm_root = re.sub(r"[_/\\-]+", " ", root_folder_name).lower()
+        for pat, label in UNIVERSITY_ALIASES:
+            if re.search(pat, norm_root, re.I):
+                return label
+        for u in known_univs:
+            if u.lower() in norm_root:
+                return u
+
+    # 3. Search full path + filename for aliases or known DB universities
+    combined_norm = re.sub(r"[_/\\-]+", " ", f"{rel_path} {file_name}").lower()
+    for pat, label in UNIVERSITY_ALIASES:
+        if re.search(pat, combined_norm, re.I):
+            return label
+
+    for u in known_univs:
+        if u.lower() in combined_norm:
+            return u
+
+    # 4. Final fallback dropdown
+    return default_univ
+
+
 def _classify_scanned_item(
     file_name: str,
     rel_path: str,
+    root_folder_name: str,
     known_univs: list[str],
     default_univ: str,
     default_batch: str,
     default_prog: str,
     default_sem: str,
 ) -> dict:
-    # Normalize underscores/slashes so regex word boundaries match codes like CU_BCA_...
     normalized_text = re.sub(r"[_/\\-]+", " ", f"{rel_path} {file_name}").lower()
 
-    if any(k in normalized_text for k in ["mcq", "question bank", "qb", "objective"]):
+    if any(k in normalized_text for k in ["mcq", "question bank", "qb", "objective", "item bank", "test bank", "quiz"]):
         cat = "MCQ"
     elif any(k in normalized_text for k in ["slm", "self learning", "study material", "handout", "module", "notes", "unit"]):
         cat = "SLM"
@@ -223,23 +300,14 @@ def _classify_scanned_item(
     else:
         cat = "Other Academic Documents"
 
-    # 1. Detect University via built-in aliases first, then known DB universities, then fallback
-    det_univ = ""
-    for pat, label in UNIVERSITY_ALIASES:
-        if re.search(pat, normalized_text, re.I):
-            det_univ = label
-            break
+    det_univ = _detect_university_from_drive(
+        rel_path=rel_path,
+        file_name=file_name,
+        root_folder_name=root_folder_name,
+        known_univs=known_univs,
+        default_univ=default_univ,
+    )
 
-    if not det_univ:
-        for u in known_univs:
-            if u.lower() in normalized_text:
-                det_univ = u
-                break
-
-    if not det_univ:
-        det_univ = default_univ
-
-    # Auto-uncheck archived / "Do Not Use" folders
     is_archived = bool(re.search(r"\b(?:do not use|dnd|old)\b", normalized_text, re.I))
 
     det_batch = default_batch
@@ -315,8 +383,19 @@ def scan_google_drive_folder_recursive(
 ) -> pd.DataFrame:
     """
     Read-only recursive crawler for a Google Drive folder link.
-    Never modifies, cuts, or deletes source files.
+    Automatically detects University names from top-level Drive folder names.
     """
+    root_folder_name = ""
+    try:
+        root_meta = (
+            drive_service.files()
+            .get(fileId=source_folder_id, fields="id, name", supportsAllDrives=True)
+            .execute()
+        )
+        root_folder_name = root_meta.get("name", "")
+    except Exception:
+        root_folder_name = ""
+
     discovered = []
     queue = [(source_folder_id, "")]
 
@@ -346,6 +425,7 @@ def scan_google_drive_folder_recursive(
                     meta = _classify_scanned_item(
                         item["name"],
                         curr_path,
+                        root_folder_name,
                         known_univs,
                         default_univ,
                         default_batch,
@@ -716,7 +796,6 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
             st.success("Saved Destination Folder & Sheet IDs!")
             st.rerun()
 
-    # Unified university list from both Schemes and Segregated Documents
     univ_df = pd.read_sql_query(
         """
         SELECT DISTINCT university_name FROM schemes WHERE TRIM(university_name) != ''
@@ -740,7 +819,8 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
     with scan_tab:
         st.write("### Paste Any Shared Google Drive Folder Link to Scan & Auto-Segregate")
         st.caption(
-            "Non-destructive mode: source files are never deleted or cut—only scanned, classified, and indexed or copied."
+            "Auto-picks University name directly from Drive folder names (CU, VGU, KUK, SGVU, etc.). "
+            "Fallback dropdown is used only when a file has no university folder."
         )
 
         src_link_input = st.text_input(
@@ -749,7 +829,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
         )
 
         d1, d2, d3, d4 = st.columns(4)
-        def_univ = d1.selectbox("Fallback University (if undetected)", univ_opts, key="scan_def_u")
+        def_univ = d1.selectbox("Fallback University (only if folder has none)", univ_opts, key="scan_def_u")
         def_batch = d2.text_input("Fallback Batch", value="2025-2026", key="scan_def_b")
         def_prog = d3.text_input("Fallback Program", value="MCA", key="scan_def_p")
         def_sem = d4.selectbox(
@@ -765,7 +845,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
                 st.warning("Please paste a valid Google Drive folder link.")
             else:
                 folder_id = extract_google_id(src_link_input)
-                with st.spinner("Scanning Google Drive folder & classifying documents..."):
+                with st.spinner("Scanning Google Drive folder & auto-detecting universities..."):
                     try:
                         scanned_df = scan_google_drive_folder_recursive(
                             drive_service,
