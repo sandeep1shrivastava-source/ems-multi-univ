@@ -29,6 +29,24 @@ DOC_CATEGORIES = [
     "Other Academic Documents",
 ]
 
+UNIVERSITY_ALIASES = [
+    (r"\b(?:andhra|au)\b", "Andhra University"),
+    (r"\b(?:cu|chandigarh)\b", "Chandigarh University (CU)"),
+    (r"\b(?:vgu|vivekananda)\b", "Vivekananda Global University (VGU)"),
+    (r"\b(?:kuk|kurukshetra)\b", "Kurukshetra University (KUK)"),
+    (r"\b(?:sgvu|suresh\s*gyan)\b", "Suresh Gyan Vihar University (SGVU)"),
+    (r"\b(?:mgr|m\.g\.r)\b", "Dr. M.G.R. Educational and Research Institute (MGR)"),
+    (r"\b(?:bdu|bharathidasan)\b", "Bharathidasan University (BDU)"),
+    (r"\bperiyar\b", "Periyar University"),
+    (r"\bjain\b", "Jain University"),
+    (r"\bbharath\b", "Bharath University"),
+    (r"\bcenturi[ao]n\b", "Centurion University"),
+    (r"\bmanipal\b", "Manipal University"),
+    (r"\bamity\b", "Amity University"),
+    (r"\blpu|lovely\s*professional\b", "Lovely Professional University (LPU)"),
+    (r"\bsrm\b", "SRM Institute of Science and Technology"),
+]
+
 
 def init_doc_repo_table(conn: sqlite3.Connection):
     conn.execute("""
@@ -108,7 +126,6 @@ def _get_google_clients():
         except Exception:
             pass
 
-    # 1. Active User OAuth token already stored in session
     if "google_oauth_token" in st.session_state:
         try:
             creds = UserCredentials.from_authorized_user_info(
@@ -123,7 +140,6 @@ def _get_google_clients():
         except Exception:
             st.session_state.pop("google_oauth_token", None)
 
-    # 2. Single-use OAuth callback (?code=...) from Google redirect_uri
     auth_code = st.query_params.get("code")
     if auth_code and oauth_cfg:
         st.query_params.clear()
@@ -161,7 +177,6 @@ def _get_google_clients():
                     "Please click Connect Google Drive again."
                 )
 
-    # 3. Service Account fallback
     if sa_creds is None and os.path.exists("gdrive_credentials.json"):
         try:
             sa_creds = ServiceCredentials.from_service_account_file(
@@ -190,33 +205,47 @@ def _classify_scanned_item(
     default_prog: str,
     default_sem: str,
 ) -> dict:
-    combined = f"{rel_path} {file_name}".lower()
+    # Normalize underscores/slashes so regex word boundaries match codes like CU_BCA_...
+    normalized_text = re.sub(r"[_/\\-]+", " ", f"{rel_path} {file_name}").lower()
 
-    if any(k in combined for k in ["mcq", "question bank", "qb", "question_bank", "objective"]):
+    if any(k in normalized_text for k in ["mcq", "question bank", "qb", "objective"]):
         cat = "MCQ"
-    elif any(k in combined for k in ["slm", "self learning", "study material", "handout", "module", "notes", "unit"]):
+    elif any(k in normalized_text for k in ["slm", "self learning", "study material", "handout", "module", "notes", "unit"]):
         cat = "SLM"
-    elif any(k in combined for k in ["faq", "frequently asked"]):
+    elif any(k in normalized_text for k in ["faq", "frequently asked"]):
         cat = "FAQ"
-    elif any(k in combined for k in ["syllabus", "scheme", "curriculum", "ordinance"]):
+    elif any(k in normalized_text for k in ["syllabus", "scheme", "curriculum", "ordinance", "structure"]):
         cat = "Syllabus & Scheme"
-    elif any(k in combined for k in ["pyq", "previous year", "past paper", "old paper", "model paper"]):
+    elif any(k in normalized_text for k in ["pyq", "previous year", "past paper", "old paper", "model paper"]):
         cat = "Previous Year Papers (PYQ)"
-    elif any(k in combined for k in ["assignment", "lab", "practical"]):
+    elif any(k in normalized_text for k in ["assignment", "lab", "practical"]):
         cat = "Assignments & Lab Manuals"
     else:
         cat = "Other Academic Documents"
 
-    det_univ = default_univ
-    for u in known_univs:
-        if u.lower() in combined:
-            det_univ = u
+    # 1. Detect University via built-in aliases first, then known DB universities, then fallback
+    det_univ = ""
+    for pat, label in UNIVERSITY_ALIASES:
+        if re.search(pat, normalized_text, re.I):
+            det_univ = label
             break
+
+    if not det_univ:
+        for u in known_univs:
+            if u.lower() in normalized_text:
+                det_univ = u
+                break
+
+    if not det_univ:
+        det_univ = default_univ
+
+    # Auto-uncheck archived / "Do Not Use" folders
+    is_archived = bool(re.search(r"\b(?:do not use|dnd|old)\b", normalized_text, re.I))
 
     det_batch = default_batch
     m_batch = re.search(
         r"\b(20\d{2}[-_](?:20)?\d{2}|(?:jan|jul|july|aug|sep)[-_ ]?\d{2,4})\b",
-        combined,
+        f"{rel_path} {file_name}",
         re.I,
     )
     if m_batch:
@@ -226,24 +255,25 @@ def _classify_scanned_item(
     prog_patterns = [
         (r"\bmca\b", "MCA"),
         (r"\bmba\b", "MBA"),
-        (r"\bb\.?tech\b", "B.Tech"),
-        (r"\bm\.?tech\b", "M.Tech"),
+        (r"\bb\s*tech\b", "B.Tech"),
+        (r"\bm\s*tech\b", "M.Tech"),
         (r"\bbca\b", "BCA"),
         (r"\bbba\b", "BBA"),
-        (r"\bm\.?sc\b", "M.Sc"),
-        (r"\bb\.?sc\b", "B.Sc"),
-        (r"\bm\.?com\b", "M.Com"),
-        (r"\bb\.?com\b", "B.Com"),
+        (r"\bbajmc\b|\bba\s*jmc\b", "BAJMC"),
+        (r"\bm\s*sc\b", "M.Sc"),
+        (r"\bb\s*sc\b", "B.Sc"),
+        (r"\bm\s*com\b", "M.Com"),
+        (r"\bb\s*com\b", "B.Com"),
         (r"\bma\b", "MA"),
         (r"\bba\b", "BA"),
     ]
     for pat, label in prog_patterns:
-        if re.search(pat, combined, re.I):
+        if re.search(pat, normalized_text, re.I):
             det_prog = label
             break
 
     det_sem = default_sem
-    m_sem = re.search(r"\bsem(?:ester)?[-_ ]*([1-8]|i{1,3}|iv|v|vi{1,3})\b", combined, re.I)
+    m_sem = re.search(r"\bsem(?:ester)?[-_ ]*([1-8]|i{1,3}|iv|v|vi{1,3})\b", normalized_text, re.I)
     if m_sem:
         raw_s = m_sem.group(1).upper()
         roman_map = {
@@ -263,6 +293,7 @@ def _classify_scanned_item(
     det_code = m_code.group(1).upper() if m_code else ""
 
     return {
+        "Include": not is_archived,
         "University": det_univ,
         "Batch": det_batch,
         "Program": det_prog,
@@ -280,7 +311,7 @@ def scan_google_drive_folder_recursive(
     default_batch: str,
     default_prog: str,
     default_sem: str,
-    max_files: int = 500,
+    max_files: int = 2000,
 ) -> pd.DataFrame:
     """
     Read-only recursive crawler for a Google Drive folder link.
@@ -323,7 +354,7 @@ def scan_google_drive_folder_recursive(
                     )
                     can_copy = item.get("capabilities", {}).get("canCopy", True)
                     discovered.append({
-                        "Include": True,
+                        "Include": meta["Include"],
                         "File Name": item["name"],
                         "Source Subfolder": curr_path or "/",
                         "University": meta["University"],
@@ -420,7 +451,6 @@ def segregate_scanned_drive_files(
     Non-destructive segregation: indexes existing Drive links directly
     or copies files into University/Batch/Program/Semester/Category on target Drive.
     Automatically falls back to link-indexing whenever a file has cannotCopyFile.
-    Returns (processed_count, skipped_duplicates, fallback_link_only_count).
     """
     clean_root = extract_google_id(root_folder_id)
     sheet_batch_rows = []
@@ -488,7 +518,6 @@ def segregate_scanned_drive_files(
             except HttpError as copy_err:
                 err_str = str(copy_err)
                 if copy_err.resp.status == 403 or "cannotCopyFile" in err_str:
-                    # Source owner disabled copying/downloading -> gracefully index original link
                     fallback_link_only += 1
                     folder_path_str = f"{folder_path_str} [Link-Only: Copy Restricted]"
                 else:
@@ -687,15 +716,19 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
             st.success("Saved Destination Folder & Sheet IDs!")
             st.rerun()
 
-    schemes_df = pd.read_sql_query(
-        "SELECT DISTINCT university_name, batch, program, semester FROM schemes ORDER BY university_name",
+    # Unified university list from both Schemes and Segregated Documents
+    univ_df = pd.read_sql_query(
+        """
+        SELECT DISTINCT university_name FROM schemes WHERE TRIM(university_name) != ''
+        UNION
+        SELECT DISTINCT university_name FROM academic_documents WHERE TRIM(university_name) != ''
+        ORDER BY university_name
+        """,
         conn,
     )
-    univ_opts = (
-        schemes_df["university_name"].unique().tolist()
-        if not schemes_df.empty
-        else ["Andhra University"]
-    )
+    known_from_aliases = [label for _, label in UNIVERSITY_ALIASES]
+    db_univs = univ_df["university_name"].tolist() if not univ_df.empty else []
+    univ_opts = sorted(list(set(db_univs + known_from_aliases))) or ["Andhra University"]
 
     scan_tab, up_tab, report_tab, browse_tab = st.tabs([
         "1. Auto-Scan Google Drive Link & Segregate",
@@ -716,7 +749,7 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
         )
 
         d1, d2, d3, d4 = st.columns(4)
-        def_univ = d1.selectbox("Fallback University", univ_opts, key="scan_def_u")
+        def_univ = d1.selectbox("Fallback University (if undetected)", univ_opts, key="scan_def_u")
         def_batch = d2.text_input("Fallback Batch", value="2025-2026", key="scan_def_b")
         def_prog = d3.text_input("Fallback Program", value="MCA", key="scan_def_p")
         def_sem = d4.selectbox(
@@ -752,7 +785,11 @@ def render_doc_segregator_tab(conn: sqlite3.Connection):
             if s_df.empty:
                 st.warning("No files were found inside that Google Drive folder link.")
             else:
-                st.success(f"Discovered **{len(s_df)} documents**! Review or edit tags below:")
+                detected_u_count = s_df["University"].nunique()
+                st.success(
+                    f"Discovered **{len(s_df)} documents** across **{detected_u_count} university/universities**! "
+                    "Review or edit tags below:"
+                )
                 edited_scan_df = st.data_editor(
                     s_df,
                     column_config={
