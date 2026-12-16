@@ -444,3 +444,27 @@ def render_user_rights_admin_tab(conn: sqlite3.Connection, current_user: dict):
             columns=["ID", "Email", "Full Name", "Role", "Allowed Modules", "Active (1=Yes)", "Created At"],
         )
         st.dataframe(df_u, use_container_width=True)
+
+        st.markdown("---")
+        st.markdown("#### Remove / Permanently Delete a User")
+        deletable_emails = [
+            row[1] for row in users_df
+            if str(row[1]).strip().lower() != str(current_user.get("email", "")).strip().lower()
+        ]
+        if deletable_emails:
+            c_del1, c_del2 = st.columns([3, 1])
+            del_email = c_del1.selectbox(
+                "Select Email to Delete Permanently",
+                options=deletable_emails,
+                key="delete_user_email_select",
+            )
+            c_del2.write("")
+            c_del2.write("")
+            if c_del2.button("Delete User", type="secondary", key="delete_user_confirm_btn", use_container_width=True):
+                conn.execute("DELETE FROM ems_users WHERE LOWER(email) = ?", (del_email.strip().lower(),))
+                conn.commit()
+                _sync_sqlite_to_sheet(conn)
+                st.success(f"Deleted **{del_email}** from EMS and updated User_Rights sheet.")
+                st.rerun()
+        else:
+            st.caption("No other user accounts available to delete.")
