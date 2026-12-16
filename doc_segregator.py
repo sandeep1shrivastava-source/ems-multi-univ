@@ -154,11 +154,13 @@ def _get_google_clients():
             creds = UserCredentials.from_authorized_user_info(
                 st.session_state["google_oauth_token"], SCOPES
             )
+            eff_sheet = extract_google_id(st.session_state.get("user_custom_sheet_id", "")) or sheet_id
+            eff_root = extract_google_id(st.session_state.get("user_custom_root_id", "")) or root_folder_id
             return (
                 build("drive", "v3", credentials=creds),
                 gspread.authorize(creds),
-                root_folder_id,
-                sheet_id,
+                eff_root,
+                eff_sheet,
             )
         except Exception:
             st.session_state.pop("google_oauth_token", None)
@@ -742,6 +744,22 @@ def _load_repository_dataframe(conn: sqlite3.Connection, gc, sheet_id: str) -> p
 
 
 def render_doc_segregator_tab(conn: sqlite3.Connection):
+    with st.expander("⚙️ My Target Google Sheet & Folder Settings (Optional — Use Your Own Sheet)", expanded=False):
+        c_s1, c_s2 = st.columns(2)
+        custom_sh = c_s1.text_input(
+            "Target Google Sheet URL or ID (leave blank for central Master Sheet)",
+            value=st.session_state.get("user_custom_sheet_id", ""),
+            placeholder="https://docs.google.com/spreadsheets/d/...",
+            key="user_custom_sheet_input",
+        )
+        custom_rt = c_s2.text_input(
+            "Destination Root Drive Folder URL or ID (optional)",
+            value=st.session_state.get("user_custom_root_id", ""),
+            placeholder="https://drive.google.com/drive/folders/...",
+            key="user_custom_root_input",
+        )
+        st.session_state["user_custom_sheet_id"] = custom_sh.strip()
+        st.session_state["user_custom_root_id"] = custom_rt.strip()
     init_doc_repo_table(conn)
     st.subheader("Google Drive Auto-Scanner, Document Segregator & Repository")
 
